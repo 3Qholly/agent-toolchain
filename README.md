@@ -50,7 +50,7 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/YOUR_USERNAME/agent-toolchain.git
+git clone https://github.com/3Qholly/agent-toolchain/tree/qt-desktop-sync.git
 cd agent-toolchain
 
 # 安装依赖
