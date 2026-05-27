@@ -1,1 +1,0 @@
-# chart_visualization skill

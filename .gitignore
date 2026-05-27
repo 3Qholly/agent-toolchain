@@ -7,6 +7,11 @@ dist/
 build/
 .eggs/
 
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
 # Virtual environments
 venv/
 .venv/
@@ -15,6 +20,7 @@ env/
 # IDE
 .vscode/
 .idea/
+.claude/settings.local.json
 *.swp
 *.swo
 
@@ -29,9 +35,30 @@ Thumbs.db
 .pytest_cache/
 htmlcov/
 .coverage
+tests/
+_*.py
+_*.txt
+=*
+src/_*.py
+src/_*.txt
+src/_*.log
+src/_*.ps1
+src/deerflow_skills/**/test.py
 
 # Data files (keep examples)
 *.mat
 *.npy
 !examples/data/*.mat
 !examples/data/*.npy
+
+# Local generated artifacts
+projects/
+charts/
+Document/
+simulation_output/
+src/deerflow_skills/web/uploads/
+*.docx
+analysis_*.md
+deep_research_*.md
+simulation_analysis_*.md
+SESSION_SUMMARY*.md

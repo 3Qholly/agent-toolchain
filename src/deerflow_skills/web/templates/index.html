@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DeerFlow 无线定位论文复现工具链</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body>
+    <header class="header">
+        <div class="header-inner">
+            <div class="logo">
+                <span class="logo-icon">DF</span>
+                <div>
+                    <h1>DeerFlow</h1>
+                    <p class="subtitle">Wireless Localization Research Toolchain</p>
+                </div>
+            </div>
+            <nav class="nav">
+                <button class="nav-btn active" data-tab="agent">Agent</button>
+                <button class="nav-btn" data-tab="verify">算法复现</button>
+                <button class="nav-btn" data-tab="review">论文审阅</button>
+                <button class="nav-btn" data-tab="chart">图表</button>
+                <button class="nav-btn" data-tab="analysis">结果分析</button>
+                <button class="nav-btn" data-tab="research">文献对比</button>
+                <button class="nav-btn" data-tab="docs">代码文档</button>
+            </nav>
+        </div>
+    </header>
+
+    <main class="main">
+        <section class="tab-panel active" id="tab-agent">
+            <div class="card agent-card">
+                <div class="card-header">
+                    <h2>AI Agent</h2>
+                    <p>上传无线定位论文，用自然语言串联审阅、算法提取、MATLAB 复现、仿真分析和 Word 报告。</p>
+                </div>
+                <div class="agent-chat" id="agentChat">
+                    <div class="chat-msg system">
+                        <div class="msg-avatar">DF</div>
+                        <div class="msg-content">
+                            <p>你好，我可以帮你处理无线定位领域论文：</p>
+                            <ul>
+                                <li>提取论文中心思想、优缺点和算法创造逻辑</li>
+                                <li>从 RSS / TOA / TDOA / AOA / 混合测量论文中生成 MATLAB 算法</li>
+                                <li>检查 MATLAB 代码是否忠实匹配论文公式、步骤和参数</li>
+                                <li>运行仿真并分析 RMSE、准确率、召回率等指标</li>
+                                <li>整理文献对比与 Word 报告</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+                <div class="agent-input">
+                    <div class="input-row">
+                        <input type="text" id="agentInput" placeholder="例如：审阅这篇定位论文，并复现其中的 MATLAB 算法" autocomplete="off">
+                        <label class="file-attach" title="附加论文或数据文件">
+                            <input type="file" id="agentFile" hidden>
+                            <span class="attach-icon">+</span>
+                            <span id="agentFileName" class="attach-name"></span>
+                        </label>
+                        <button class="btn btn-primary" id="agentSend">发送</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-verify">
+            <div class="card">
+                <div class="card-header">
+                    <h2>无线定位算法复现</h2>
+                    <p>适用于任意无线定位论文，只要算法可用 MATLAB 表达。系统会重点检查算法创造逻辑：测量模型、目标函数、近似/松弛、迭代更新、参数和定位输出是否与论文一致。</p>
+                </div>
+                <form id="verifyForm" class="form">
+                    <div class="form-group">
+                        <label>论文文件</label>
+                        <div class="file-drop" id="verifyDrop">
+                            <input type="file" id="verifyFile" accept=".pdf,.tex,.md,.txt" hidden>
+                            <p>拖放论文到这里，或 <span class="link">点击选择</span></p>
+                            <p class="hint">支持 .pdf / .tex / .md / .txt</p>
+                        </div>
+                        <div class="file-info" id="verifyFileInfo"></div>
+                    </div>
+                    <div class="form-group">
+                        <label>项目文件夹</label>
+                        <input type="text" id="verifyProjectDir" placeholder="例如：toa_nlos_2024_verify" value="paper_verify">
+                    </div>
+                    <div class="form-group">
+                        <label>定位任务类型</label>
+                        <select id="verifyLocalizationTask">
+                            <option value="auto">自动识别</option>
+                            <option value="source_localization">源/目标定位</option>
+                            <option value="node_localization">节点定位</option>
+                            <option value="cooperative_localization">协作定位</option>
+                            <option value="tracking">动态跟踪</option>
+                            <option value="nlos_robust">NLOS/鲁棒定位</option>
+                            <option value="joint_parameter_localization">位置与信道参数联合估计</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>测量模型</label>
+                        <div class="chart-types" id="measurementTypes">
+                            <label class="chip selected"><input type="radio" name="measurementType" value="auto" checked>自动</label>
+                            <label class="chip"><input type="radio" name="measurementType" value="rss">RSS</label>
+                            <label class="chip"><input type="radio" name="measurementType" value="toa">TOA</label>
+                            <label class="chip"><input type="radio" name="measurementType" value="tdoa">TDOA</label>
+                            <label class="chip"><input type="radio" name="measurementType" value="aoa">AOA</label>
+                            <label class="chip"><input type="radio" name="measurementType" value="hybrid">混合</label>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>本地 MATLAB 路径 <span class="optional">可选</span></label>
+                        <input type="text" id="verifyMatlabPath" placeholder="例如：F:\matlab\bin\matlab.exe">
+                    </div>
+                    <div class="form-group">
+                        <label>定位正确阈值 (m)</label>
+                        <input type="text" id="verifyThreshold" value="3.0">
+                    </div>
+                    <div class="form-group">
+                        <label>运行超时 (秒)</label>
+                        <input type="text" id="verifyTimeout" value="600">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">开始复现与逻辑审查</button>
+                </form>
+                <div class="result-area" id="verifyResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-review">
+            <div class="card">
+                <div class="card-header">
+                    <h2>论文审阅</h2>
+                    <p>提取论文中心思想、贡献、优缺点、局限性和后续研究方向。</p>
+                </div>
+                <form id="reviewForm" class="form">
+                    <div class="form-group">
+                        <label>论文文件</label>
+                        <div class="file-drop" id="reviewDrop">
+                            <input type="file" id="reviewFile" accept=".pdf,.tex,.md,.txt" hidden>
+                            <p>拖放文件到这里，或 <span class="link">点击选择</span></p>
+                            <p class="hint">支持 .pdf / .tex / .md / .txt</p>
+                        </div>
+                        <div class="file-info" id="reviewFileInfo"></div>
+                    </div>
+                    <div class="form-group">
+                        <label>审阅标准</label>
+                        <select id="reviewStandard">
+                            <option value="ieee">IEEE</option>
+                            <option value="acm">ACM</option>
+                            <option value="springer">Springer</option>
+                            <option value="general">通用</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">开始审阅</button>
+                </form>
+                <div class="result-area" id="reviewResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-chart">
+            <div class="card">
+                <div class="card-header">
+                    <h2>图表生成</h2>
+                    <p>生成 CDF、RMSE 曲线、箱线图等论文级图表。</p>
+                </div>
+                <form id="chartForm" class="form">
+                    <div class="form-group">
+                        <label>图表类型</label>
+                        <div class="chart-types" id="chartTypes">
+                            <label class="chip selected"><input type="radio" name="chartType" value="cdf" checked>CDF</label>
+                            <label class="chip"><input type="radio" name="chartType" value="rmse_vs_snr">RMSE vs SNR</label>
+                            <label class="chip"><input type="radio" name="chartType" value="heatmap">热力图</label>
+                            <label class="chip"><input type="radio" name="chartType" value="boxplot">箱线图</label>
+                            <label class="chip"><input type="radio" name="chartType" value="bar">柱状图</label>
+                            <label class="chip"><input type="radio" name="chartType" value="line">折线图</label>
+                            <label class="chip"><input type="radio" name="chartType" value="scatter">散点图</label>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>数据文件 <span class="optional">可选</span></label>
+                        <div class="file-drop" id="chartDrop">
+                            <input type="file" id="chartFile" accept=".mat,.npy,.csv,.json,.npz" hidden>
+                            <p>拖放文件到这里，或 <span class="link">点击选择</span></p>
+                            <p class="hint">支持 .mat / .npy / .csv / .json / .npz</p>
+                        </div>
+                        <div class="file-info" id="chartFileInfo"></div>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">生成图表</button>
+                </form>
+                <div class="result-area" id="chartResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-analysis">
+            <div class="card">
+                <div class="card-header">
+                    <h2>结果分析</h2>
+                    <p>分析仿真数据，计算 RMSE、准确率、召回率和误差分布统计。</p>
+                </div>
+                <form id="analysisForm" class="form">
+                    <div class="form-group">
+                        <label>数据文件 <span class="optional">可选</span></label>
+                        <div class="file-drop" id="analysisDrop">
+                            <input type="file" id="analysisFile" accept=".mat,.csv,.json,.npy,.npz" hidden>
+                            <p>拖放文件到这里，或 <span class="link">点击选择</span></p>
+                            <p class="hint">支持 .mat / .csv / .json / .npy / .npz</p>
+                        </div>
+                        <div class="file-info" id="analysisFileInfo"></div>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">开始分析</button>
+                </form>
+                <div class="result-area" id="analysisResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-research">
+            <div class="card">
+                <div class="card-header">
+                    <h2>文献对比</h2>
+                    <p>检索代表性对比算法，分析优势、短板和后续工作方向。</p>
+                </div>
+                <form id="researchForm" class="form">
+                    <div class="form-group">
+                        <label>研究主题</label>
+                        <input type="text" id="researchQuery" placeholder="例如：RSS NLOS robust localization comparison algorithms">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">开始检索</button>
+                </form>
+                <div class="result-area" id="researchResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-docs">
+            <div class="card">
+                <div class="card-header">
+                    <h2>代码文档</h2>
+                    <p>为 MATLAB、Python 或 Notebook 代码生成结构化说明。</p>
+                </div>
+                <form id="docsForm" class="form">
+                    <div class="form-group">
+                        <label>代码文件</label>
+                        <div class="file-drop" id="docsDrop">
+                            <input type="file" id="docsFile" accept=".py,.m,.ipynb" hidden>
+                            <p>拖放文件到这里，或 <span class="link">点击选择</span></p>
+                            <p class="hint">支持 .py / .m / .ipynb</p>
+                        </div>
+                        <div class="file-info" id="docsFileInfo"></div>
+                    </div>
+                    <div class="form-group">
+                        <label>或输入目录路径</label>
+                        <input type="text" id="docsDirPath" placeholder="例如：src/deerflow_skills/">
+                    </div>
+                    <div class="form-group">
+                        <label>输出格式</label>
+                        <select id="docsFormat">
+                            <option value="markdown">Markdown</option>
+                            <option value="latex">LaTeX</option>
+                            <option value="html">HTML</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-lg">生成文档</button>
+                </form>
+                <div class="result-area" id="docsResult"></div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <p>DeerFlow Communication Skills Toolchain v0.1.0 - 面向无线定位论文复现、仿真和报告生成</p>
+    </footer>
+
+    <script src="/static/app.js?v=20260521_browsefix"></script>
+</body>
+</html>

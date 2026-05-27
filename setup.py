@@ -41,6 +41,7 @@ setup(
         "click>=8.0.0",
         "jinja2>=3.1.0",
         "PyYAML>=6.0",
+        "flask>=3.0.0",
     ],
     extras_require={
         "deerflow": [
@@ -51,11 +52,15 @@ setup(
             "plotly>=5.14.0",
             "seaborn>=0.12.0",
         ],
+        "qt": [
+            "PySide6>=6.6.0",
+        ],
         "all": [
             "langgraph>=0.2.0",
             "langchain>=0.3.0",
             "plotly>=5.14.0",
             "seaborn>=0.12.0",
+            "PySide6>=6.6.0",
         ],
     },
     entry_points={
@@ -64,6 +69,9 @@ setup(
             "deerflow-viz=deerflow_skills.cli:viz",
             "deerflow-docs=deerflow_skills.cli:docs",
             "deerflow-research=deerflow_skills.cli:research",
+            "deerflow-agent=deerflow_skills.cli:agent",
+            "deerflow-web=deerflow_skills.web.app:main",
+            "deerflow-qt=deerflow_skills.qt_app:main",
         ],
         "deerflow_skills": [
             "academic_paper_review=deerflow_skills.academic_paper_review:AcademicPaperReviewSkill",

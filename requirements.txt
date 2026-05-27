@@ -8,6 +8,10 @@ rich>=13.0.0
 click>=8.0.0
 jinja2>=3.1.0
 PyYAML>=6.0
+flask>=3.0.0
+
+# Optional: Qt desktop GUI
+# PySide6>=6.6.0
 
 # Optional: DeerFlow integration
 # langgraph>=0.2.0
