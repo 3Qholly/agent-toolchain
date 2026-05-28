@@ -165,6 +165,7 @@ class ChartVisualizationSkill(SkillBase):
             # --- Load or fabricate data ----------------------------------------
             if input_path.suffix.lower() in {".mat", ".npy", ".csv", ".json", ".npz"} and input_path.exists():
                 data = self._load_data(input_path)
+                data = self._filter_numeric_data(data)
                 labels = config.params.get("labels", [])
                 if not labels and isinstance(data, dict):
                     labels = list(data.keys())
@@ -275,6 +276,40 @@ class ChartVisualizationSkill(SkillBase):
         else:
             raise ValueError(f"Unsupported data format: {suffix}")
 
+    def _filter_numeric_data(self, data: Any) -> Any:
+        """Keep only numeric arrays so MATLAB metadata/timestamps do not break plots."""
+        if not isinstance(data, dict):
+            return data
+
+        numeric: dict[str, np.ndarray] = {}
+        for key, value in data.items():
+            self._collect_numeric_series(str(key), value, numeric)
+        if not numeric:
+            raise ValueError("No numeric arrays found in the input data.")
+        return numeric
+
+    def _collect_numeric_series(self, label: str, value: Any, output: dict[str, np.ndarray]) -> None:
+        arr = np.asarray(value)
+        if arr.dtype.fields:
+            for field in arr.dtype.fields:
+                self._collect_numeric_series(f"{label}.{field}", arr[field], output)
+            return
+        if arr.dtype.kind in {"U", "S"}:
+            return
+        if arr.dtype.kind == "O":
+            for idx, item in enumerate(arr.reshape(-1)):
+                if isinstance(item, (str, bytes)):
+                    continue
+                self._collect_numeric_series(f"{label}.{idx}", item, output)
+            return
+        try:
+            vals = np.asarray(arr, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            return
+        vals = vals[np.isfinite(vals)]
+        if vals.size:
+            output[label] = vals
+
     # ------------------------------------------------------------------
     # Chart generation dispatcher
     # ------------------------------------------------------------------
@@ -326,7 +361,10 @@ class ChartVisualizationSkill(SkillBase):
         colours = plt.cm.tab10(np.linspace(0, 1, max(len(data), 3)))
 
         for idx, (label, values) in enumerate(data.items()):
-            sorted_vals = np.sort(np.asarray(values, dtype=float))
+            sorted_vals = np.sort(np.asarray(values, dtype=float).reshape(-1))
+            sorted_vals = sorted_vals[np.isfinite(sorted_vals)]
+            if sorted_vals.size == 0:
+                continue
             cdf_y = np.linspace(0, 1, len(sorted_vals))
             ax.plot(sorted_vals, cdf_y, linewidth=1.4, color=colours[idx % len(colours)],
                     label=label)

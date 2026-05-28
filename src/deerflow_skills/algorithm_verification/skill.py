@@ -38,6 +38,7 @@ class AlgorithmVerificationSkill(SkillBase):
         self._matlab_path = config.params.get("matlab_path", "")
         self._localization_task = config.params.get("localization_task", "auto")
         self._measurement_model = config.params.get("measurement_model", "auto")
+        self._allow_python_fallback = bool(config.params.get("allow_python_fallback", False))
         console.print(Panel.fit(f"[bold cyan]算法验证管线[/]\n论文:{input_path.name}\n项目:{project_path}",border_style="cyan"))
         errors,artifacts,all_metrics,summaries=[],[],{},[]
         with Progress(SpinnerColumn(),TextColumn("[progress.description]{task.description}"),console=console) as progress:
@@ -52,7 +53,11 @@ class AlgorithmVerificationSkill(SkillBase):
             t=progress.add_task("[cyan]3/6 生成MATLAB...",total=None)
             matlab_dir=project_path/"matlab"
             matlab_dir.mkdir(parents=True,exist_ok=True)
-            matlab_files=self._generate_matlab(paper_content,algo_analysis,matlab_dir)
+            matlab_files=self._resolve_existing_matlab_files(config)
+            if matlab_files:
+                console.print("  [green]使用已提取/手动确认的 MATLAB 源码，不重新生成。[/green]")
+            else:
+                matlab_files=self._generate_matlab(paper_content,algo_analysis,matlab_dir)
             artifacts.extend(str(p) for p in matlab_files)
             progress.update(t,completed=100,description=f"[green]3/6 生成{len(matlab_files)}个文件")
             t=progress.add_task("[cyan]4/6 运行仿真...",total=None)
@@ -73,6 +78,22 @@ class AlgorithmVerificationSkill(SkillBase):
             progress.update(t,completed=100,description="[green]6/6 报告完成")
         console.print(f"\n[bold green]管线完成![/] 报告:{report_path}")
         return SkillResult(success=len(errors)==0,output_path=str(project_path),summary=" | ".join(filter(None,summaries)) or f"验证完成:{project_path}",metrics=all_metrics,errors=errors,artifacts=artifacts)
+
+    def _resolve_existing_matlab_files(self, config: SkillConfig) -> list[Path]:
+        raw = config.params.get("matlab_files") or config.params.get("matlab_file") or ""
+        if not raw:
+            return []
+        if isinstance(raw, (str, Path)):
+            candidates = [p.strip().strip('"').strip("'") for p in re.split(r"[;\n]", str(raw)) if p.strip()]
+        else:
+            candidates = [str(p) for p in raw]
+
+        files: list[Path] = []
+        for item in candidates:
+            path = Path(item)
+            if path.exists() and path.is_file() and path.suffix.lower() == ".m":
+                files.append(path)
+        return files
 
     def _resolve_project_dir(self, project_dir: str) -> Path:
         p = Path(project_dir)
@@ -273,8 +294,11 @@ Output ONLY MATLAB code."""
         for mf in matlab_files:
             r = self._try_matlab(mf, timeout)
             if not r["success"]:
-                console.print("  [yellow]MATLAB不可用，Python回退...[/yellow]")
-                r = self._python_fallback(mf, project_dir)
+                if self._allow_python_fallback:
+                    console.print("  [yellow]MATLAB不可用或执行失败，Python回退...[/yellow]")
+                    r = self._python_fallback(mf, project_dir)
+                else:
+                    console.print("  [red]MATLAB不可用或执行失败，已停止；请配置 MATLAB 路径或修正脚本后重试。[/red]")
             results.append(r)
         return results
 
@@ -299,17 +323,27 @@ Output ONLY MATLAB code."""
             return r
         try:
             wd = str(m_file.parent)
-            cmd = [exe, "-nodisplay", "-nosplash", "-nodesktop", "-r",
-                   f"cd('{wd}'); run('{m_file.name}'); exit;"]
+            safe_wd = wd.replace("'", "''")
+            safe_name = m_file.name.replace("'", "''")
+            cmd = [exe, "-batch", f"cd('{safe_wd}'); run('{safe_name}');"]
+            console.print(f"  [cyan]调用本地 MATLAB: {m_file.name}[/cyan]")
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=wd)
             if proc.returncode == 0:
                 r["success"] = True
                 r["summary"] = f"MATLAB: {m_file.name} OK"
-                for ext in [".mat", ".png", ".fig"]:
-                    for cand in m_file.parent.glob(f"*{ext}"):
+                seen = set()
+                for ext in [".mat", ".png", ".fig", ".csv", ".xlsx"]:
+                    for cand in list(m_file.parent.glob(f"*{ext}")) + list(m_file.parent.glob(f"**/*{ext}")):
+                        if cand in seen:
+                            continue
+                        seen.add(cand)
                         r["artifacts"].append(str(cand))
             else:
                 r["errors"].append(f"MATLAB exit {proc.returncode}")
+                if proc.stderr:
+                    r["errors"].append(proc.stderr[-2000:])
+                if proc.stdout:
+                    r["errors"].append(proc.stdout[-2000:])
         except subprocess.TimeoutExpired:
             r["errors"].append(f"Timeout after {timeout}s")
         except Exception as e:
@@ -382,6 +416,13 @@ Output ONLY MATLAB code."""
                             all_rmse.extend(d["rmse"].tolist())
                     except Exception:
                         pass
+                if ap.suffix == ".mat" and ap.exists():
+                    try:
+                        import scipy.io as sio
+                        d = sio.loadmat(ap)
+                        all_rmse.extend(self._extract_metric_values(d, {"rmse", "rmse_results", "error", "errors", "localization_error"}))
+                    except Exception:
+                        pass
             for k, v in sr.get("metrics", {}).items():
                 a["metrics"][k] = v
         if all_rmse:
@@ -393,6 +434,34 @@ Output ONLY MATLAB code."""
         else:
             a["summary"] = "未找到数值结果"
         return a
+
+    def _extract_metric_values(self, value, preferred_keys: set[str], label: str = "") -> list[float]:
+        values: list[float] = []
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if str(key).startswith("__"):
+                    continue
+                values.extend(self._extract_metric_values(item, preferred_keys, str(key).lower()))
+            return values
+
+        arr = np.asarray(value)
+        if arr.dtype.fields:
+            for field in arr.dtype.fields:
+                values.extend(self._extract_metric_values(arr[field], preferred_keys, str(field).lower()))
+            return values
+        if arr.dtype.kind == "O":
+            for item in arr.reshape(-1):
+                if isinstance(item, (str, bytes)):
+                    continue
+                values.extend(self._extract_metric_values(item, preferred_keys, label))
+            return values
+        if label not in preferred_keys:
+            return values
+        try:
+            numeric = np.asarray(arr, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            return values
+        return numeric[np.isfinite(numeric)].tolist()
 
     def _generate_report(self, input_path, content, algo, matlab_files, sim_results, analysis, project_dir) -> Path:
         paper_name = input_path.stem

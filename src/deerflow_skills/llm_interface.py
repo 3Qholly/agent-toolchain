@@ -67,20 +67,75 @@ class LLMInterface:
             return self._rule_based_fallback(system_prompt, user_prompt, **kwargs)
 
     # Provider configs: (api_url, env_var, default_model)
+    # These providers expose OpenAI-compatible chat-completions APIs.
     _PROVIDERS = {
         "openai": ("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY", "gpt-4o-mini"),
         "deepseek": ("https://api.deepseek.com/v1/chat/completions", "DEEPSEEK_API_KEY", "deepseek-chat"),
         "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "DASHSCOPE_API_KEY", "qwen-plus"),
         "zhipu": ("https://open.bigmodel.cn/api/paas/v4/chat/completions", "ZHIPU_API_KEY", "glm-4-flash"),
         "kimi": ("https://api.moonshot.cn/v1/chat/completions", "MOONSHOT_API_KEY", "moonshot-v1-8k"),
+        "siliconflow": ("https://api.siliconflow.cn/v1/chat/completions", "SILICONFLOW_API_KEY", "Qwen/Qwen2.5-72B-Instruct"),
+        "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", "openai/gpt-4o-mini"),
+        "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY", "llama-3.1-8b-instant"),
+        "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "GEMINI_API_KEY", "gemini-1.5-flash"),
+        "volcengine": ("https://ark.cn-beijing.volces.com/api/v3/chat/completions", "ARK_API_KEY", "doubao-1-5-lite-32k-250115"),
+        "custom": ("", "LLM_API_KEY", "gpt-4o-mini"),
     }
+
+    _PROVIDER_LABELS = {
+        "openai": "OpenAI",
+        "deepseek": "DeepSeek",
+        "qwen": "通义千问 / DashScope",
+        "zhipu": "智谱 GLM",
+        "kimi": "Kimi / Moonshot",
+        "siliconflow": "硅基流动 SiliconFlow",
+        "openrouter": "OpenRouter",
+        "groq": "Groq",
+        "gemini": "Google Gemini(OpenAI兼容)",
+        "volcengine": "火山方舟 / Doubao",
+        "custom": "自定义 OpenAI-Compatible",
+    }
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        cls._instance = None
+
+    @classmethod
+    def provider_options(cls) -> list[dict[str, str]]:
+        return [
+            {
+                "name": name,
+                "label": cls._PROVIDER_LABELS.get(name, name),
+                "base_url": url,
+                "env_var": env_var,
+                "model": model,
+            }
+            for name, (url, env_var, model) in cls._PROVIDERS.items()
+        ]
 
     def _detect_provider(self) -> tuple:
         """Auto-detect available LLM provider from env vars."""
+        custom_key = os.environ.get("LLM_API_KEY", "")
+        custom_url = os.environ.get("LLM_BASE_URL", "")
+        custom_model = os.environ.get("LLM_MODEL", "")
+        if custom_key and custom_url:
+            return (custom_url, custom_key, custom_model or self._PROVIDERS["custom"][2], "custom")
+
+        preferred = os.environ.get("LLM_PROVIDER", "").strip().lower()
+        if preferred in self._PROVIDERS:
+            url, env_var, model = self._PROVIDERS[preferred]
+            key = os.environ.get(env_var, "") or custom_key
+            api_url = os.environ.get("LLM_BASE_URL", "") or url
+            default_model = os.environ.get("LLM_MODEL", "") or model
+            if key and api_url:
+                return (api_url, key, default_model, preferred)
+
         for name, (url, env_var, model) in self._PROVIDERS.items():
+            if name == "custom":
+                continue
             key = os.environ.get(env_var, "")
             if key:
-                return (url, key, model, name)
+                return (os.environ.get("LLM_BASE_URL", "") or url, key, os.environ.get("LLM_MODEL", "") or model, name)
         return (None, None, None, None)
 
     def _call_openai(self, system_prompt: str, user_prompt: str, **kwargs) -> LLMResponse:
@@ -96,7 +151,9 @@ class LLMInterface:
                 default_model = self._PROVIDERS["openai"][2]
                 provider = "openai"
 
-            model = kwargs.get("model", default_model)
+            model = kwargs.get("model", None)
+            if model in (None, "auto", ""):
+                model = default_model
             temperature = kwargs.get("temperature", 0.3)
             max_tokens = kwargs.get("max_tokens", 4096)
 

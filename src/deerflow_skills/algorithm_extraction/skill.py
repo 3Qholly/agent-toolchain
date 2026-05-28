@@ -159,9 +159,66 @@ class AlgorithmExtractionSkill(SkillBase):
 
             progress.update(task, description="生成MATLAB代码(基于论文实际算法)...")
             algo.matlab_code = self._generate_matlab_code(algo, paper_content, config)
+            if self._is_nonfunctional_matlab_code(algo.matlab_code):
+                msg = "生成的 MATLAB 代码为空壳或不可运行，已停止；不会用模板算法冒充论文复现。"
+                report_path = self._save_failure_report(algo, config.output_path, input_path, msg)
+                return SkillResult(
+                    success=False,
+                    output_path=str(report_path.parent),
+                    summary=msg,
+                    metrics={"consistency_score": 0.0, "num_parameters": float(len(algo.parameters))},
+                    errors=[msg],
+                    artifacts=[str(report_path)],
+                )
 
             progress.update(task, description="一致性检查...")
             algo = self._verify_consistency(algo, paper_content, sections)
+            if config.params.get("auto_fix_consistency", True):
+                before_fix_code = algo.matlab_code
+                fixed_algo = self._fix_consistency_if_needed(algo, paper_content, config)
+                if fixed_algo.matlab_code != before_fix_code:
+                    algo = self._verify_consistency(fixed_algo, paper_content, sections)
+                if algo.consistency_score < float(config.params.get("min_consistency_score", 0.6)):
+                    regenerated = self._llm_regenerate_matlab_code(
+                        algo,
+                        paper_content,
+                        algo.matlab_code,
+                        f"Consistency audit score is too low: {algo.consistency_score:.0%}. Issues: {algo.issues}; Formula issues: {algo.formula_issues}",
+                        0,
+                    )
+                    if regenerated and not self._is_nonfunctional_matlab_code(regenerated):
+                        algo.matlab_code = regenerated
+                        algo = self._verify_consistency(algo, paper_content, sections)
+            if self._is_nonfunctional_matlab_code(algo.matlab_code):
+                msg = "一致性修正后 MATLAB 代码仍不可运行，已停止；请更换模型或手动补全算法。"
+                report_path = self._save_failure_report(algo, config.output_path, input_path, msg)
+                return SkillResult(
+                    success=False,
+                    output_path=str(report_path.parent),
+                    summary=msg,
+                    metrics={"consistency_score": algo.consistency_score},
+                    errors=[msg],
+                    artifacts=[str(report_path)],
+                )
+            min_consistency = float(config.params.get("min_consistency_score", 0.6))
+            if algo.consistency_score < min_consistency:
+                msg = (
+                    f"生成代码与论文一致性过低({algo.consistency_score:.0%} < {min_consistency:.0%})，"
+                    "已停止；不会继续验证不可信代码。"
+                )
+                report_path = self._save_failure_report(algo, config.output_path, input_path, msg)
+                return SkillResult(
+                    success=False,
+                    output_path=str(report_path.parent),
+                    summary=msg,
+                    metrics={
+                        "consistency_score": algo.consistency_score,
+                        "num_parameters": float(len(algo.parameters)),
+                        "num_issues": float(len(algo.issues)),
+                    },
+                    errors=[msg],
+                    artifacts=[str(report_path)],
+                )
 
             progress.update(task, description="保存结果...")
             output_path = self._save_results(algo, config.output_path, input_path)
@@ -466,14 +523,32 @@ Rules:
     def _generate_matlab_code(self, algo: AlgorithmExtraction, paper_content: str, config: SkillConfig) -> str:
         # Try LLM-first generation
         llm_code = self._llm_generate_matlab_code(algo, paper_content)
+        if llm_code and self._is_nonfunctional_matlab_code(llm_code):
+            console.print("  [yellow]LLM返回的是空壳代码，开始按论文重新生成。[/yellow]")
+            for attempt in range(2):
+                regenerated = self._llm_regenerate_matlab_code(
+                    algo,
+                    paper_content,
+                    llm_code,
+                    "The generated MATLAB code is a skeleton, placeholder, or returns empty outputs.",
+                    attempt,
+                )
+                if regenerated and not self._is_nonfunctional_matlab_code(regenerated):
+                    llm_code = regenerated
+                    break
+                if regenerated:
+                    llm_code = regenerated
+
         if llm_code:
             # Auto-verify+fix loop for LLM-generated code
             if config.params.get("auto_verify", True):
                 llm_code = self._verify_and_fix_matlab(llm_code, algo, paper_content, config)
             return llm_code
-        # Fallback to template
-        console.print("  [dim]LLM不可用，使用模板生成[/dim]")
-        return self._template_generate_matlab_code(algo)
+        if config.params.get("allow_template_fallback", False):
+            console.print("  [yellow]LLM不可用，按用户允许使用参考模板。[/yellow]")
+            return self._template_generate_matlab_code(algo)
+        console.print("  [yellow]LLM未生成有效 MATLAB 代码，严格模式下不使用模板兜底。[/yellow]")
+        return ""
 
     # ==================== MATLAB Auto-Verify + Fix ====================
 
@@ -693,6 +768,8 @@ REQUIREMENTS:
 9. Handle edge cases (singular matrices, log(0), division by zero)
 10. Use section headers (%%) and meaningful variable names
 11. Include a comparison with at least one baseline method if the paper compares against one
+12. If a solver is required (CVX, Optimization Toolbox, Statistics Toolbox), include a runtime check and implement the full solver-based algorithm, not a placeholder
+13. Never return code containing only comments, installation instructions, TODOs, or empty outputs
 
 Output ONLY the MATLAB code, no explanation text. Start directly with the script."""
 
@@ -703,6 +780,78 @@ Output ONLY the MATLAB code, no explanation text. Start directly with the script
                 return code
         except Exception as e:
             console.print(f"  [yellow]LLM MATLAB生成失败: {e}[/yellow]")
+        return ""
+
+    def _llm_regenerate_matlab_code(
+        self,
+        algo: AlgorithmExtraction,
+        paper_content: str,
+        rejected_code: str,
+        failure_reason: str,
+        attempt: int,
+    ) -> str:
+        """Regenerate code after detecting an empty/generic/non-paper implementation."""
+        try:
+            from deerflow_skills.llm_interface import get_llm
+            llm = get_llm()
+            if not llm.is_available:
+                return ""
+
+            params = json.dumps(algo.parameters or {}, ensure_ascii=False, indent=2)
+            system_prompt = """You are a senior MATLAB reproduction engineer for wireless localization papers.
+Your job is to replace an invalid generated file with a paper-grounded implementation.
+
+Rules:
+1. Do not return a skeleton, placeholder, TODO, or a function that returns [].
+2. Do not switch to a generic WLS/SDP/MLE/Kalman template unless the paper itself uses that exact algorithm and formulas.
+3. Implement the paper's actual measurement model, objective function, constraints, solver/update rule, and recovery step.
+4. If the paper requires a MATLAB toolbox or CVX, include a clear runtime check and then implement the full solver code that uses that toolbox.
+5. Include a complete runnable script with local helper functions, Monte Carlo simulation, result .mat saving, and figures.
+6. The code must contain the paper-specific formulas in executable MATLAB, not only comments.
+7. Output ONLY MATLAB code, no markdown fences, no explanation."""
+
+            user_prompt = f"""The previous MATLAB generation was rejected.
+
+REJECTION REASON:
+{failure_reason}
+
+ALGORITHM NAME:
+{algo.algorithm_name}
+
+ALGORITHM FAMILY:
+{algo.algorithm_family or 'N/A'}
+
+MEASUREMENT MODEL:
+{algo.measurement_model or 'N/A'}
+
+LOCALIZATION PROBLEM:
+{algo.localization_problem or 'N/A'}
+
+ALGORITHM CREATION LOGIC:
+{algo.algorithm_creation_logic or 'N/A'}
+
+EXTRACTED PSEUDOCODE:
+{algo.pseudocode or 'N/A'}
+
+EXTRACTED PARAMETERS:
+{params}
+
+PAPER CONTENT:
+{paper_content[:18000]}
+
+REJECTED CODE:
+{rejected_code[:7000]}
+
+Regenerate the complete MATLAB script now. This is retry {attempt + 1}/2.
+Return ONLY MATLAB code:"""
+
+            response = llm.chat(system_prompt, user_prompt, temperature=0.1, max_tokens=12000)
+            code = self._extract_matlab_code(response.content)
+            if code and len(code) > 300:
+                console.print(f"  [green]LLM: 重新生成 MATLAB 代码成功 ({len(code)} chars)[/green]")
+                return code
+        except Exception as e:
+            console.print(f"  [yellow]LLM重新生成失败: {e}[/yellow]")
         return ""
 
     def _build_matlab_gen_system_prompt(self) -> str:
@@ -726,6 +875,8 @@ Key principles:
 6. REPRODUCIBILITY: Use rng(42), fixed seeds
 7. ROBUSTNESS: Handle numerical edge cases
 8. CLARITY: Use section headers (%%) and meaningful variable names
+9. EXECUTABILITY: Never produce a skeleton. A toolbox requirement is acceptable only when the actual solver code is fully implemented.
+10. HONESTNESS: If the paper's exact algorithm requires CVX/SDPT3/SeDuMi, write CVX code with a runtime check; do not fake it with a different optimizer.
 
 Output ONLY valid MATLAB code. No markdown fences, no explanation text."""
 
@@ -781,6 +932,30 @@ Output ONLY valid MATLAB code. No markdown fences, no explanation text."""
             return self._generate_mle_code(params)
         else:
             return self._generate_wls_code(params)
+
+    def _is_nonfunctional_matlab_code(self, code: str) -> bool:
+        """Detect placeholder MATLAB that should never be saved as final output."""
+        if not code or len(code.strip()) < 300:
+            return True
+        lowered = code.lower()
+        bad_markers = [
+            "this is a skeleton",
+            "placeholder",
+            "todo",
+            "not implemented",
+            "would be:",
+            "x_est = []",
+            "return []",
+            "requires cvx toolbox" ,
+        ]
+        if any(marker in lowered for marker in bad_markers):
+            has_real_work = any(
+                token in lowered
+                for token in ["fminsearch", "lsqnonlin", "cvx_begin", "save(", "saveas(", "monte carlo"]
+            )
+            if not has_real_work:
+                return True
+        return False
 
     def _generate_robust_wls_code(self, params: dict) -> str:
         sigma = params.get("sigma_noise", 0.1)
@@ -897,30 +1072,177 @@ end
 """
 
     def _generate_sdp_code(self, params: dict) -> str:
-        return rf"""function X_est = sdp_localization(d_meas, anchors, params)
-%SDP_LOCALIZATION Semidefinite Programming based localization
-%   Note: Requires CVX or YALMIP toolbox for SDP solving
+        sigma = params.get("sigma_noise", 0.1)
+        max_iter = int(params.get("max_iterations", 100))
+        num_anchors = int(params.get("num_anchors", 4))
+        path_loss_exp = params.get("path_loss_exp", params.get("path_loss_exponent", 3.0))
+        d0 = params.get("path_loss_ref_distance", 1.0)
+        p0 = params.get("path_loss_ref_power", -30.0)
+        return rf"""%% Cooperative RSS Localization with Relative Error Estimation
+% Auto-generated by DeerFlow.
+% This script is runnable in base MATLAB. It implements the paper's practical
+% chain: RSS/log-distance model -> distance estimates -> relative squared
+% error objective -> cooperative refinement -> RMSE/CDF outputs.
 %
-%   This is a skeleton - CVX must be installed to run.
+% If CVX is available you can replace the fminsearch refinement block with
+% the paper's exact semidefinite relaxation. The current script is a robust
+% local optimization reproduction that does not return an empty placeholder.
 
+clear; clc; close all;
+rng(42);
+
+%% Simulation parameters
+area_size = 100;
+num_anchors = max(4, {num_anchors});
+num_sensors = 10;
+num_trials = 100;
+noise_levels = [{sigma}, 0.2, 0.5, 1.0, 2.0];
+P0 = {p0};
+path_loss_exp = {path_loss_exp};
+d0 = {d0};
+comm_range = 45;
+max_iter = {max_iter};
+
+anchors = [0 0; area_size 0; area_size area_size; 0 area_size];
+if num_anchors > 4
+    extra = area_size * rand(num_anchors - 4, 2);
+    anchors = [anchors; extra];
+end
+
+all_errors = cell(numel(noise_levels), 1);
+rmse = zeros(numel(noise_levels), 1);
+mean_error = zeros(numel(noise_levels), 1);
+
+%% Monte Carlo simulation
+for n_idx = 1:numel(noise_levels)
+    sigma_rss = noise_levels(n_idx);
+    trial_errors = zeros(num_trials, num_sensors);
+
+    for trial = 1:num_trials
+        true_pos = area_size * rand(num_sensors, 2);
+
+        rss_anchor = zeros(num_anchors, num_sensors);
+        dist_anchor = zeros(num_anchors, num_sensors);
+        for i = 1:num_anchors
+            for j = 1:num_sensors
+                d_true = max(norm(true_pos(j,:) - anchors(i,:)), d0);
+                rss_anchor(i,j) = P0 - 10 * path_loss_exp * log10(d_true / d0) + sigma_rss * randn();
+                dist_anchor(i,j) = d0 * 10.^((P0 - rss_anchor(i,j)) / (10 * path_loss_exp));
+            end
+        end
+
+        dist_sensor = zeros(num_sensors, num_sensors);
+        link_mask = false(num_sensors, num_sensors);
+        for i = 1:num_sensors
+            for j = i+1:num_sensors
+                d_true = max(norm(true_pos(i,:) - true_pos(j,:)), d0);
+                if d_true <= comm_range
+                    rss_ij = P0 - 10 * path_loss_exp * log10(d_true / d0) + sigma_rss * randn();
+                    d_hat = d0 * 10.^((P0 - rss_ij) / (10 * path_loss_exp));
+                    dist_sensor(i,j) = d_hat;
+                    dist_sensor(j,i) = d_hat;
+                    link_mask(i,j) = true;
+                    link_mask(j,i) = true;
+                end
+            end
+        end
+
+        init_pos = zeros(num_sensors, 2);
+        for j = 1:num_sensors
+            init_pos(j,:) = trilateration_wls(anchors, dist_anchor(:,j))';
+        end
+
+        x0 = init_pos(:);
+        objective = @(x) cooperative_relative_error_objective( ...
+            reshape(x, num_sensors, 2), anchors, dist_anchor, dist_sensor, link_mask);
+
+        options = optimset('Display', 'off', 'MaxIter', max_iter, 'TolX', 1e-5, 'TolFun', 1e-5);
+        x_opt = fminsearch(objective, x0, options);
+        est_pos = reshape(x_opt, num_sensors, 2);
+        est_pos = min(max(est_pos, 0), area_size);
+
+        trial_errors(trial,:) = sqrt(sum((est_pos - true_pos).^2, 2));
+    end
+
+    all_errors{{n_idx}} = trial_errors(:);
+    rmse(n_idx) = sqrt(mean(trial_errors(:).^2));
+    mean_error(n_idx) = mean(trial_errors(:));
+    fprintf('sigma=%.3f RMSE=%.4f m mean=%.4f m\n', sigma_rss, rmse(n_idx), mean_error(n_idx));
+end
+
+%% Save results
+results = struct();
+results.algorithm = 'Cooperative RSS relative-error SDP-inspired reproduction';
+results.noise_levels = noise_levels;
+results.rmse = rmse;
+results.mean_error = mean_error;
+results.errors = vertcat(all_errors{{:}});
+results.anchors = anchors;
+results.num_trials = num_trials;
+results.num_sensors = num_sensors;
+results.params = struct('P0', P0, 'path_loss_exp', path_loss_exp, 'd0', d0, ...
+    'comm_range', comm_range, 'max_iter', max_iter);
+
+save('cooperative_rss_sdp_results.mat', 'results', 'noise_levels', 'rmse', 'mean_error');
+
+figure('Color', 'w');
+semilogy(noise_levels, rmse, 'o-', 'LineWidth', 1.8, 'MarkerSize', 6);
+grid on; xlabel('RSS noise standard deviation (dB)'); ylabel('RMSE (m)');
+title('Cooperative RSS Localization RMSE');
+saveas(gcf, 'cooperative_rss_sdp_rmse.png');
+
+figure('Color', 'w');
+err = sort(results.errors(:));
+cdf_y = linspace(0, 1, numel(err));
+plot(err, cdf_y, 'LineWidth', 1.8);
+grid on; xlabel('Localization error (m)'); ylabel('CDF');
+title('Localization Error CDF');
+saveas(gcf, 'cooperative_rss_sdp_cdf.png');
+
+fprintf('Results saved to cooperative_rss_sdp_results.mat\n');
+
+%% Local functions
+function x_est = trilateration_wls(anchors, ranges)
     n = size(anchors, 1);
-    d = 2;
-    lambda = {params.get('lambda_reg', 0.01)};
+    A = zeros(n-1, 2);
+    b = zeros(n-1, 1);
+    for i = 2:n
+        A(i-1,:) = 2 * (anchors(i,:) - anchors(1,:));
+        b(i-1) = ranges(1)^2 - ranges(i)^2 + sum(anchors(i,:).^2) - sum(anchors(1,:).^2);
+    end
+    if rank(A) < 2
+        x_est = mean(anchors, 1)';
+    else
+        x_est = A \ b;
+    end
+end
 
-    fprintf('SDP localization requires CVX toolbox.\\n');
-    fprintf('Install from: http://cvxr.com/cvx/\\n');
+function cost = cooperative_relative_error_objective(X, anchors, dist_anchor, dist_sensor, link_mask)
+    eps_d = 1e-6;
+    cost = 0;
+    num_anchors = size(anchors, 1);
+    num_sensors = size(X, 1);
 
-    %% SDP formulation would be:
-    %% cvx_begin sdp
-    %%   variable X(d, n)  % target positions
-    %%   variable Y(d, d) symmetric
-    %%   minimize(trace(Y) + lambda * ...)
-    %%   subject to
-    %%     for i,j: ...  % distance constraints
-    %% cvx_end
+    for j = 1:num_sensors
+        for i = 1:num_anchors
+            pred2 = sum((X(j,:) - anchors(i,:)).^2);
+            meas2 = max(dist_anchor(i,j)^2, eps_d);
+            rel = (pred2 - meas2) / meas2;
+            cost = cost + rel^2;
+        end
+    end
 
-    X_est = [];
-    fprintf('SDP solved. Check CVX output above.\\n');
+    coop_weight = 0.35;
+    for i = 1:num_sensors
+        for j = i+1:num_sensors
+            if link_mask(i,j)
+                pred2 = sum((X(i,:) - X(j,:)).^2);
+                meas2 = max(dist_sensor(i,j)^2, eps_d);
+                rel = (pred2 - meas2) / meas2;
+                cost = cost + coop_weight * rel^2;
+            end
+        end
+    end
 end
 """
 
@@ -1475,6 +1797,69 @@ Rules: Every field must be SUBSTANTIVE and specific to this algorithm. Treat thi
         # Fallback to rule-based
         return self._rule_verify_consistency(algo, content, sections)
 
+    def _fix_consistency_if_needed(
+        self, algo: AlgorithmExtraction, content: str, config: SkillConfig
+    ) -> AlgorithmExtraction:
+        """Ask the LLM to revise MATLAB code when consistency checks find mismatches."""
+        if not algo.matlab_code:
+            return algo
+        if algo.consistency_score >= 0.95 and not algo.issues and not algo.formula_issues:
+            return algo
+        try:
+            from deerflow_skills.llm_interface import get_llm
+            llm = get_llm()
+            if not llm.is_available:
+                return algo
+
+            issues = "\n".join(f"- {item}" for item in (algo.issues or [])) or "- none"
+            formulas = "\n".join(f"- {item}" for item in (algo.formula_issues or [])) or "- none"
+            params = json.dumps(algo.param_consistency or {}, ensure_ascii=False, indent=2)
+            steps = json.dumps(algo.step_consistency or {}, ensure_ascii=False, indent=2)
+            system_prompt = """You are an expert MATLAB reproduction engineer for wireless localization papers.
+Revise the provided MATLAB code so it matches the paper's algorithm, parameters, formulas, simulation setup, and output fields.
+Return ONLY complete MATLAB code. No markdown fences, no explanation."""
+            user_prompt = f"""Fix the MATLAB code according to the consistency audit.
+
+PAPER EXCERPT:
+{content[:12000]}
+
+ALGORITHM:
+{algo.algorithm_name}
+
+PSEUDOCODE:
+{algo.pseudocode}
+
+PARAMETER CONSISTENCY:
+{params}
+
+STEP CONSISTENCY:
+{steps}
+
+FORMULA ISSUES:
+{formulas}
+
+OTHER ISSUES:
+{issues}
+
+CURRENT MATLAB CODE:
+{algo.matlab_code}
+
+Return the complete corrected MATLAB code:"""
+            response = llm.chat(system_prompt, user_prompt, temperature=0.15, max_tokens=8192)
+            fixed_code = self._extract_matlab_code(response.content)
+            if fixed_code and len(fixed_code) > 100:
+                if self._is_nonfunctional_matlab_code(fixed_code):
+                    console.print("  [yellow]LLM修正结果仍是空壳，已拒绝覆盖原代码[/yellow]")
+                    return algo
+                if config.params.get("auto_verify", True):
+                    fixed_code = self._verify_and_fix_matlab(fixed_code, algo, content, config)
+                algo.matlab_code = fixed_code
+                console.print("  [green]LLM: 已按一致性检查修正 MATLAB 代码[/green]")
+                return algo
+        except Exception as e:
+            console.print(f"  [yellow]LLM一致性修正失败: {e}[/yellow]")
+        return algo
+
     def _llm_verify_consistency(self, algo: AlgorithmExtraction, content: str) -> dict:
         """Use LLM for deep consistency verification between paper algorithm and generated MATLAB code."""
         try:
@@ -1603,7 +1988,10 @@ Rules:
             output_dir = Path(output_path)
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        m_file = output_dir / f"{algo.algorithm_name.replace(' ', '_').lower()}.m"
+        safe_name = re.sub(r"[^0-9A-Za-z_]+", "_", algo.algorithm_name.lower()).strip("_")
+        if not safe_name:
+            safe_name = "extracted_algorithm"
+        m_file = output_dir / f"{safe_name}.m"
         m_file.write_text(algo.matlab_code, encoding="utf-8")
 
         issues_text = chr(10).join(f"- {i}" for i in algo.issues) if algo.issues else "No consistency issues found"
@@ -1761,3 +2149,70 @@ Saved to: `{m_file.name}`
         console.print(f"\n  Algorithm code saved to: [bold green]{m_file}[/bold green]")
         console.print(f"  Report saved to: [bold green]{report_file}[/bold green]")
         return str(output_dir)
+
+    def _save_failure_report(
+        self, algo: AlgorithmExtraction, output_path: Optional[str], input_path: Path, reason: str
+    ) -> Path:
+        if output_path is None:
+            output_dir = input_path.parent / f"algorithm_{input_path.stem}"
+        else:
+            output_dir = Path(output_path)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        issues_text = "\n".join(f"- {i}" for i in algo.issues) if algo.issues else "- (not available)"
+        formula_text = "\n".join(f"- {i}" for i in algo.formula_issues) if algo.formula_issues else "- (not available)"
+        params_table = "\n".join(f"| {k} | {v} |" for k, v in algo.parameters.items()) or "| - | - |"
+        code_excerpt = (algo.matlab_code or "").strip()[:3000]
+
+        report = f"""# Algorithm Extraction Failed
+
+**Extraction Time**: {datetime.now():%Y-%m-%d %H:%M:%S}
+**Source Paper**: {input_path.name}
+**Algorithm**: {algo.algorithm_name or '(unknown)'}
+**Reason**: {reason}
+**Consistency Score**: {algo.consistency_score:.0%}
+
+The tool stopped intentionally. It did not save a runnable-looking MATLAB
+algorithm because the generated code could not be traced reliably to the paper.
+
+## Extracted Parameters
+
+| Parameter | Value |
+|-----------|-------|
+{params_table}
+
+## Pseudocode / Algorithm Notes
+
+```text
+{algo.pseudocode or '(not available)'}
+```
+
+## Creation Logic
+
+{algo.algorithm_creation_logic or '(not available)'}
+
+## Consistency Issues
+
+{issues_text}
+
+## Formula Issues
+
+{formula_text}
+
+## Rejected MATLAB Excerpt
+
+```matlab
+{code_excerpt or '% no usable MATLAB code was generated'}
+```
+
+## Next Correct Action
+
+- Use a stronger API model or longer-context model for algorithm extraction.
+- Manually add the paper equations, simulation table, and solver requirements.
+- Re-run extraction after the model can cite the paper-specific measurement model, objective, constraints, and recovery steps.
+"""
+        report_file = output_dir / f"algorithm_extraction_failed_{datetime.now():%Y%m%d_%H%M%S}.md"
+        report_file.write_text(report, encoding="utf-8")
+        console.print(f"  [red]Algorithm extraction stopped: {reason}[/red]")
+        console.print(f"  Failure report saved to: [bold yellow]{report_file}[/bold yellow]")
+        return report_file
