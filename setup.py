@@ -42,6 +42,7 @@ setup(
         "jinja2>=3.1.0",
         "PyYAML>=6.0",
         "flask>=3.0.0",
+        "PyPDF2>=3.0.0",
     ],
     extras_require={
         "deerflow": [
