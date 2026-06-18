@@ -1,4 +1,4 @@
-﻿"""
+"""
 MATLAB Runner Skill
 Generates .m files from extracted algorithms, runs MATLAB simulations,
 and saves data results in corresponding folders.
@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from ..registry import SkillBase, SkillConfig, SkillResult
+from ..matlab_locator import find_matlab_executable
 
 console = Console()
 
@@ -166,29 +167,10 @@ fprintf('Results saved to simulation_results.mat\n');
         return self._simulate_matlab_run(m_file, config)
 
     def _find_matlab(self, override: Optional[str] = None) -> Optional[str]:
-        if override and Path(override).exists():
-            console.print(f"  [dim]使用配置的MATLAB路径: {override}[/dim]")
-            return override
-        if override:
-            # Try appending /bin/matlab.exe for directory paths
-            for suffix in ["/bin/matlab.exe", "\\bin\\matlab.exe", "/bin/matlab", "\\bin\\matlab"]:
-                candidate = Path(override + suffix) if not override.endswith(suffix) else Path(override)
-                if candidate.exists():
-                    console.print(f"  [dim]使用配置的MATLAB路径: {candidate}[/dim]")
-                    return str(candidate)
-        try:
-            result = subprocess.run(
-                ["where", "matlab"], capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                for line in result.stdout.strip().split("\n"):
-                    line = line.strip()
-                    if line and Path(line).exists():
-                        console.print(f"  [dim]找到MATLAB: {line}[/dim]")
-                        return line
-        except Exception:
-            pass
-        return None
+        matlab = find_matlab_executable(override)
+        if matlab:
+            console.print(f"  [dim]找到MATLAB: {matlab}[/dim]")
+        return matlab
 
     def _run_real_matlab(self, m_file: Path, matlab_path: str, config: SkillConfig) -> dict:
         try:
@@ -211,7 +193,8 @@ fprintf('Results saved to simulation_results.mat\n');
             return {"success": False, "summary": str(e), "metrics": {}, "errors": [str(e)], "artifacts": [str(m_file)]}
 
     def _simulate_matlab_run(self, m_file: Path, config: SkillConfig) -> dict:
-        """Simulate MATLAB execution using Python/numpy for WSN localization."""
+        """Simulate MATLAB execution using Python/numpy for WSN localization.
+        Detects algorithm type from .m file content to choose appropriate simulation."""
         result = {
             "success": True,
             "summary": "",
@@ -226,27 +209,84 @@ fprintf('Results saved to simulation_results.mat\n');
             true_pos = np.array([25.0, 25.0])
             num_anchors = config.params.get("num_anchors", 4)
             sigma_noise = config.params.get("sigma_noise", 0.1)
+            max_iter = config.params.get("max_iterations", 100)
 
             anchors = area_size * np.random.rand(num_anchors, 2)
             d_true = np.sqrt(np.sum((anchors - true_pos) ** 2, axis=1)) + 0.01
 
-            P0, gamma = -30, 3.0
+            P0, gamma, d0 = -30, 3.0, 1.0
             noise = sigma_noise * np.random.randn(num_anchors)
-            rss_meas = P0 - 10 * gamma * np.log10(d_true) + noise
+            rss_meas = P0 - 10 * gamma * np.log10(d_true / d0) + noise
+            d_est = d0 * 10 ** ((P0 - rss_meas) / (10 * gamma))
 
-            # WLS localization
-            d_est = 10 ** ((P0 - rss_meas) / (10 * gamma))
-            A = np.zeros((num_anchors - 1, 2))
-            b_vec = np.zeros(num_anchors - 1)
-            for i in range(1, num_anchors):
-                A[i - 1, :] = 2 * (anchors[i, :] - anchors[0, :])
-                b_vec[i - 1] = (
-                    d_est[0] ** 2
-                    - d_est[i] ** 2
-                    + np.sum(anchors[i, :] ** 2)
-                    - np.sum(anchors[0, :] ** 2)
-                )
-            x_est = np.linalg.lstsq(A, b_vec, rcond=None)[0]
+            # Detect algorithm type from .m file content
+            mcode = m_file.read_text(encoding="utf-8", errors="replace").lower()
+            name_lower = m_file.stem.lower()
+            is_robust = any(k in name_lower or k in mcode for k in ["robust", "l1", "huber"])
+            is_mle = any(k in name_lower or k in mcode for k in ["mle", "maximum likelihood"])
+            is_sdp = any(k in name_lower or k in mcode for k in ["sdp", "semidefinite"])
+            is_iter = any(k in name_lower or k in mcode for k in ["gradient", "newton", "iterative"])
+
+            if is_robust:
+                # Iteratively reweighted LS
+                A = np.zeros((num_anchors - 1, 2)); bv = np.zeros(num_anchors - 1)
+                for i in range(1, num_anchors):
+                    A[i-1] = 2 * (anchors[i] - anchors[0])
+                    bv[i-1] = d_est[0]**2 - d_est[i]**2 + np.sum(anchors[i]**2) - np.sum(anchors[0]**2)
+                x_est = np.linalg.lstsq(A, bv, rcond=None)[0]
+                penalty = 0.5
+                for _it in range(max_iter):
+                    residuals = np.array([np.linalg.norm(x_est - anchors[i]) - d_est[i] for i in range(num_anchors)])
+                    weights = 1.0 / (np.abs(residuals) + penalty)
+                    W = np.diag(np.minimum(weights[1:], weights[0]))
+                    try: x_est = np.linalg.solve(A.T @ W @ A, A.T @ W @ bv)
+                    except np.linalg.LinAlgError: break
+                algo_tag = "RobustWLS"
+            elif is_mle:
+                best_cost, x_est = np.inf, np.array([area_size/2, area_size/2])
+                for xi in np.arange(0, area_size, 2):
+                    for yi in np.arange(0, area_size, 2):
+                        pos = np.array([xi, yi])
+                        dp = np.sqrt(np.sum((anchors - pos) ** 2, axis=1)) + 0.01
+                        rp = P0 - 10 * gamma * np.log10(dp / d0)
+                        cost = np.sum((rss_meas - rp) ** 2) / sigma_noise ** 2
+                        if cost < best_cost: best_cost, x_est = cost, pos
+                algo_tag = "MLE"
+            elif is_sdp:
+                A = np.zeros((num_anchors - 1, 2)); bv = np.zeros(num_anchors - 1)
+                for i in range(1, num_anchors):
+                    A[i-1] = 2 * (anchors[i] - anchors[0])
+                    bv[i-1] = d_est[0]**2 - d_est[i]**2 + np.sum(anchors[i]**2) - np.sum(anchors[0]**2)
+                lam = 0.01
+                x_est = np.linalg.solve(A.T @ A + lam * np.eye(2), A.T @ bv)
+                algo_tag = "SDP"
+            elif is_iter:
+                x_est = np.array([area_size/2, area_size/2])
+                lr = 0.01
+                for _it in range(max_iter):
+                    grad = np.zeros(2)
+                    for i in range(num_anchors):
+                        diff = x_est - anchors[i]
+                        dist = np.linalg.norm(diff) + 1e-6
+                        resid = dist - d_est[i]
+                        grad += 2 * resid * diff / dist
+                    x_est = x_est - lr * grad
+                algo_tag = "Iterative"
+            else:
+                # Standard WLS
+                A = np.zeros((num_anchors - 1, 2))
+                b_vec = np.zeros(num_anchors - 1)
+                for i in range(1, num_anchors):
+                    A[i - 1, :] = 2 * (anchors[i, :] - anchors[0, :])
+                    b_vec[i - 1] = (
+                        d_est[0] ** 2
+                        - d_est[i] ** 2
+                        + np.sum(anchors[i, :] ** 2)
+                        - np.sum(anchors[0, :] ** 2)
+                    )
+                x_est = np.linalg.lstsq(A, b_vec, rcond=None)[0]
+                algo_tag = "WLS"
+
             error = np.linalg.norm(x_est - true_pos)
 
             out_dir = m_file.parent
@@ -282,7 +322,7 @@ fprintf('Results saved to simulation_results.mat\n');
                 console.print(f"  [dim]scipy 未安装，跳过 .mat 格式[/dim]")
 
             result["success"] = True
-            result["summary"] = f"仿真完成 | 定位误差: {error:.4f}m | 锚节点: {num_anchors}"
+            result["summary"] = f"仿真完成({algo_tag}) | 定位误差: {error:.4f}m | 锚节点: {num_anchors}"
             result["metrics"] = {
                 "localization_error": float(error),
                 "num_anchors": float(num_anchors),
@@ -353,7 +393,7 @@ fprintf('Results saved to simulation_results.mat\n');
 
 *本报告由 DeerFlow MATLAB Runner Skill 自动生成 (v{self.version})*
 """
-        report_file = out_dir / f"matlab_report_{timestamp}.md"
+        report_file = out_dir / "matlab_report.md"
         report_file.write_text(report, encoding="utf-8")
 
         console.print(f"  📊 运行报告已保存至: [bold green]{report_file}[/bold green]")

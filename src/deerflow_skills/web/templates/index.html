@@ -25,6 +25,7 @@
                 <button class="nav-btn" data-tab="analysis">结果分析</button>
                 <button class="nav-btn" data-tab="research">文献对比</button>
                 <button class="nav-btn" data-tab="docs">代码文档</button>
+                <button class="nav-btn" data-tab="settings">设置</button>
             </nav>
         </div>
     </header>
@@ -261,6 +262,31 @@
                     <button type="submit" class="btn btn-primary btn-lg">生成文档</button>
                 </form>
                 <div class="result-area" id="docsResult"></div>
+            </div>
+        </section>
+
+        <section class="tab-panel" id="tab-settings">
+            <div class="card">
+                <div class="card-header">
+                    <h2>系统设置</h2>
+                    <p>配置 LLM API 密钥和 MATLAB 路径，无需重启服务即可生效。</p>
+                </div>
+                <form id="settingsForm" class="form" onsubmit="return false;">
+                    <div class="form-group">
+                        <label>LLM API Key (OpenAI 兼容)</label>
+                        <input type="password" id="settingsApiKey" placeholder="sk-..." autocomplete="off">
+                        <p class="hint">支持 OpenAI、DeepSeek、智谱等兼容 API。留空则使用规则回退。</p>
+                    </div>
+                    <div class="form-group">
+                        <label>LLM 模型名称</label>
+                        <input type="text" id="settingsModel" placeholder="gpt-4o-mini / deepseek-chat / glm-4-flash" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label>当前 LLM 状态</label>
+                        <div id="llmStatusBadge" style="display:inline-block;padding:4px 12px;border-radius:6px;font-size:13px;background:#fef2f2;color:#991b1b;">检测中...</div>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-lg" id="settingsSave">保存配置</button>
+                </form>
             </div>
         </section>
     </main>

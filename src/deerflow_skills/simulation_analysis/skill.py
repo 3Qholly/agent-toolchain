@@ -1,4 +1,4 @@
-﻿"""
+"""
 Simulation Analysis Skill
 Analyzes WSN localization simulation results and computes performance metrics:
 RMSE, accuracy, recall rate, precision, and F1 score.
@@ -460,7 +460,7 @@ CRLB下界为 {metrics.crlb:.4f} m，当前RMSE与CRLB的差距为 {gap:.4f} m�
 *本报告由 DeerFlow Simulation Analysis Skill 自动生成 (v{self.version})*
 """
 
-        report_file = out_dir / f"simulation_analysis_{timestamp}.md"
+        report_file = out_dir / "sim_analysis.md"
         report_file.write_text(report, encoding="utf-8")
 
         console.print(f"\n  📊 分析报告已保存至: [bold green]{report_file}[/bold green]")

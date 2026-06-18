@@ -1,4 +1,4 @@
-﻿"""
+"""
 Word Report Generation Skill
 Compiles all analysis results into a formatted Word document.
 Can auto-discover and aggregate results from other skills.
@@ -95,7 +95,7 @@ class WordReportSkill(SkillBase):
             })
 
         # Find algorithm reports
-        algo_files = list(input_path.glob("algorithm_report_*.md"))
+        algo_files = list(input_path.glob("algo_report*.md"))
         if algo_files:
             content_parts = []
             for f in algo_files[:3]:
@@ -127,7 +127,7 @@ class WordReportSkill(SkillBase):
             })
 
         # Find research reports
-        research_files = list(input_path.glob("deep_research_*.md"))
+        research_files = list(input_path.glob("research_*.md"))
         if research_files:
             content_parts = []
             for f in research_files[:3]:
@@ -146,7 +146,7 @@ class WordReportSkill(SkillBase):
         for subdir in input_path.iterdir():
             if subdir.is_dir():
                 sub_review = list(subdir.glob("review_*.md"))
-                sub_algo = list(subdir.glob("algorithm_report_*.md"))
+                sub_algo = list(subdir.glob("algo_report*.md"))
                 sub_sim = list(subdir.glob("matlab_report_*.md"))
                 for f_list in [sub_review, sub_algo, sub_sim]:
                     for f in f_list:
@@ -225,12 +225,16 @@ class WordReportSkill(SkillBase):
     ) -> str:
         """Generate .docx using python-docx, fallback to .md if unavailable."""
         output_path = config.output_path
+        title = config.params.get("title", "research_report")
+        safe_title = re.sub(r'[^\w\s-]', '', title).strip()[:50] or "report"
         if not output_path:
-            title = config.params.get("title", "research_report")
-            safe_title = re.sub(r'[^\w\s-]', '', title).strip()[:50]
-            output_path = f"{safe_title}_{datetime.now():%Y%m%d_%H%M%S}.docx"
-
-        out_path = Path(output_path)
+            out_path = Path(f"{safe_title}_{datetime.now():%Y%m%d_%H%M%S}.docx")
+        else:
+            out_path = Path(output_path)
+            # If output_path is a directory, put report file inside it
+            if out_path.is_dir() or (not out_path.suffix):
+                out_path.mkdir(parents=True, exist_ok=True)
+                out_path = out_path / f"{safe_title}_{datetime.now():%Y%m%d_%H%M%S}.docx"
 
         try:
             from docx import Document

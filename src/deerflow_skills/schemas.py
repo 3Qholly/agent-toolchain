@@ -2,10 +2,120 @@
 Skill schemas and data models for DeerFlow Communication Skills.
 """
 
+import json
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Optional, Literal
 from enum import Enum
 from pathlib import Path
+
+
+def safe_filename(name: str, max_len: int = 30) -> str:
+    """Convert a name to a safe, short filename stem.
+
+    Rules:
+    - Keep only alphanumeric, underscore, hyphen
+    - Collapse consecutive underscores
+    - Strip leading/trailing underscores
+    - Truncate to max_len characters
+    """
+    safe = re.sub(r"[^a-zA-Z0-9_\-]", "_", name)
+    safe = re.sub(r"_+", "_", safe).strip("_")
+    # If too long, take first 3 meaningful words then truncate
+    if len(safe) > max_len:
+        words = [w for w in safe.split("_") if w]
+        if len(words) > 3:
+            safe = "_".join(words[:3])
+        safe = safe[:max_len].rstrip("_")
+    return safe or "algo"
+
+
+def get_session_output_dir(task_name: str = "task", session_id: Optional[str] = None) -> Path:
+    """Create (if needed) and return a per-session output directory under outputs/.
+
+    Structure:
+        <project_root>/outputs/<YYYYMMDD_HHMMSS>_<task_name>/
+
+    Args:
+        task_name: Short label for the session (e.g. "verify", "extract", "agent").
+        session_id: Optional explicit session identifier. If None, a timestamp is used.
+
+    Returns:
+        Path to the session directory (guaranteed to exist).
+    """
+    root = Path(__file__).resolve().parent.parent.parent  # project root
+    outputs_root = root / "outputs"
+    safe_task = safe_filename(task_name, max_len=20)
+    if session_id:
+        folder = f"{session_id}_{safe_task}"
+    else:
+        folder = f"{datetime.now():%Y%m%d_%H%M%S}_{safe_task}"
+    session_dir = outputs_root / folder
+    session_dir.mkdir(parents=True, exist_ok=True)
+    return session_dir
+
+
+def extract_json(text: str, expect: str = "object") -> Any:
+    """Robustly extract JSON from LLM response text.
+
+    Tries in order:
+    1. Direct json.loads on the full text
+    2. Extract content from ```json ... ``` code blocks
+    3. Balanced-brace/bracket extraction with depth tracking
+
+    Args:
+        text: Raw LLM response text
+        expect: "object" to look for {...}, "array" to look for [...]
+    """
+    # 1. Direct parse
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+
+    # 2. Code block extraction
+    code_block = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
+    if code_block:
+        try:
+            return json.loads(code_block.group(1).strip())
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # 3. Balanced delimiter extraction
+    open_ch, close_ch = ("{", "}") if expect == "object" else ("[", "]")
+    first_open = text.find(open_ch)
+    if first_open == -1:
+        raise ValueError(f"No {open_ch} found in LLM response")
+
+    depth = 0
+    in_string = False
+    escape_next = False
+    for i in range(first_open, len(text)):
+        ch = text[i]
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == "\\":
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[first_open:i + 1])
+                except (json.JSONDecodeError, ValueError) as e:
+                    raise ValueError(f"Extracted JSON is invalid: {e}")
+
+    raise ValueError(f"Unbalanced {open_ch}/{close_ch} in LLM response")
 
 
 class SkillStatus(str, Enum):

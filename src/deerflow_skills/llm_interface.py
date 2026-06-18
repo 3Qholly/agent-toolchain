@@ -1,4 +1,4 @@
-﻿"""
+"""
 LLM interface abstraction for DeerFlow skills.
 Provides a unified interface for calling LLM backends (OpenAI, etc.)
 with a smart rule-based fallback when no API key is configured.
@@ -44,7 +44,18 @@ class LLMInterface:
     def get_instance(cls, model: str = "auto") -> LLMInterface:
         if cls._instance is None:
             cls._instance = cls(model)
+        else:
+            # Refresh API key from environment in case it was set after init
+            new_key = os.environ.get("OPENAI_API_KEY", "")
+            if new_key != cls._instance._openai_key:
+                cls._instance._openai_key = new_key
+                cls._instance._available = bool(new_key)
         return cls._instance
+
+    @classmethod
+    def reset_instance(cls):
+        """Reset the singleton so next get_instance() creates a fresh one."""
+        cls._instance = None
 
     @property
     def is_available(self) -> bool:
@@ -157,35 +168,48 @@ class LLMInterface:
             temperature = kwargs.get("temperature", 0.3)
             max_tokens = kwargs.get("max_tokens", 4096)
 
-            payload = json.dumps({
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }).encode("utf-8")
-
-            req = Request(
-                api_url,
-                data=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key}",
-                },
-            )
             import ssl
             ctx = ssl.create_default_context()
-            with urlopen(req, timeout=120, context=ctx) as resp:
-                data = json.loads(resp.read())
-                choice = data["choices"][0]
-                return LLMResponse(
-                    content=choice["message"]["content"],
-                    model=f"{provider}/{data.get('model', model)}",
-                    tokens_used=data.get("usage", {}).get("total_tokens", 0),
-                    finish_reason=choice.get("finish_reason", "stop"),
+            timeout = int(float(kwargs.get("timeout", os.environ.get("LLM_TIMEOUT_SECONDS", 240))))
+            retries = int(float(kwargs.get("retries", os.environ.get("LLM_RETRIES", 2))))
+            last_error = None
+
+            for attempt in range(retries + 1):
+                payload = json.dumps({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }).encode("utf-8")
+
+                req = Request(
+                    api_url,
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
                 )
+                try:
+                    with urlopen(req, timeout=timeout, context=ctx) as resp:
+                        data = json.loads(resp.read())
+                        choice = data["choices"][0]
+                        return LLMResponse(
+                            content=choice["message"]["content"],
+                            model=f"{provider}/{data.get('model', model)}",
+                            tokens_used=data.get("usage", {}).get("total_tokens", 0),
+                            finish_reason=choice.get("finish_reason", "stop"),
+                        )
+                except Exception as retry_error:
+                    last_error = retry_error
+                    logger.warning(
+                        f"LLM call failed ({provider}, attempt {attempt + 1}/{retries + 1}): {retry_error}"
+                    )
+                    if attempt >= retries:
+                        raise
         except Exception as e:
             logger.warning(f"LLM call failed ({provider if 'provider' in dir() else '?'}): {e}, falling back to rule-based")
             return self._rule_based_fallback(system_prompt, user_prompt, **kwargs)

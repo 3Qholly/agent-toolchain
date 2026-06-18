@@ -288,9 +288,16 @@ class DataAnalysisSkill(SkillBase):
         """Generate comprehensive analysis report in markdown."""
         if output_path is None:
             input_stem = Path(input_path).stem if input_path else "wsn_data"
-            output_path = str(
-                Path(f"analysis_{input_stem}_{datetime.now():%Y%m%d_%H%M%S}.md")
-            )
+            out_file = Path(f"analysis_{input_stem}.md")
+        else:
+            out_path = Path(output_path)
+            # If output_path is a directory, put report file inside it
+            if out_path.is_dir() or (not out_path.suffix):
+                out_path.mkdir(parents=True, exist_ok=True)
+                input_stem = Path(input_path).stem if input_path else "wsn_data"
+                out_file = out_path / f"analysis_{input_stem}.md"
+            else:
+                out_file = out_path
 
         # Build feature statistics table
         stats_table = "| 锚节点 | 均值 | 标准差 | 最小值 | 最大值 | Q25 | Q50 | Q75 |\n"
@@ -362,6 +369,7 @@ class DataAnalysisSkill(SkillBase):
 *本报告由 DeerFlow Data Analysis Skill 自动生成 (v{self.version})*
 """
 
-        Path(output_path).write_text(report_content, encoding="utf-8")
-        console.print(f"\n  📊 分析报告已保存至: [bold green]{output_path}[/bold green]")
-        return output_path
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(report_content, encoding="utf-8")
+        console.print(f"\n  📊 分析报告已保存至: [bold green]{out_file}[/bold green]")
+        return str(out_file)

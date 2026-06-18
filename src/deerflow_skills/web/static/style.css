@@ -257,14 +257,20 @@ body {
     margin-top: 1rem;
 }
 .metric-card {
-    background: #fff;
+    background: linear-gradient(135deg, #fff 0%, #f8fafc 100%);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 12px 16px;
+    border-radius: 10px;
+    padding: 14px 18px;
     min-width: 140px;
+    box-shadow: var(--shadow);
+    transition: transform 0.2s, box-shadow 0.2s;
 }
-.metric-card .metric-label { font-size: 12px; color: var(--text-muted); text-transform: uppercase; }
-.metric-card .metric-value { font-size: 20px; font-weight: 700; color: var(--primary); }
+.metric-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-lg);
+}
+.metric-card .metric-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
+.metric-card .metric-value { font-size: 22px; font-weight: 700; color: var(--primary); }
 
 .result-summary {
     background: linear-gradient(135deg, #ecfdf5, #f0fdf4);
@@ -342,6 +348,54 @@ body {
 .msg-content th, .msg-content td { border: 1px solid #d1d5db; padding: 4px 8px; }
 .msg-content th { background: #e5e7eb; }
 .msg-content img { max-width: 100%; border-radius: 8px; margin: 0.5rem 0; }
+
+/* ── Progress Tracker ─────────────────────────────────────── */
+.progress-tracker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.progress-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    transition: all 0.3s;
+}
+.progress-step.step-ok {
+    background: #ecfdf5;
+    border-color: #a7f3d0;
+}
+.progress-step.step-ok .step-icon { color: var(--success); }
+.progress-step.step-fail {
+    background: #fef2f2;
+    border-color: #fecaca;
+}
+.progress-step.step-fail .step-icon { color: var(--error); }
+.progress-step.step-pending {
+    background: #fefce8;
+    border-color: #fde68a;
+}
+.progress-step.step-pending .step-icon { color: #d97706; }
+.step-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--primary);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+}
+.step-name { flex: 1; font-weight: 500; }
+.step-icon { font-weight: 700; font-size: 14px; }
 
 .agent-input {
     border-top: 1px solid var(--border);

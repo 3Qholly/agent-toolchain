@@ -537,9 +537,15 @@ Remember:
 
     def _save_review_report(self, review, output_path, input_path):
         if output_path is None:
-            output_path = str(
-                input_path.parent / f"review_{input_path.stem}_{datetime.now():%Y%m%d_%H%M%S}.md"
-            )
+            out_file = input_path.parent / f"review_{input_path.stem}.md"
+        else:
+            out_path = Path(output_path)
+            # If output_path is a directory, put report file inside it
+            if out_path.is_dir() or (not out_path.suffix):
+                out_path.mkdir(parents=True, exist_ok=True)
+                out_file = out_path / f"review_{input_path.stem}.md"
+            else:
+                out_file = out_path
 
         contrib_lines = chr(10).join(f"- {c}" for c in review.contributions) if review.contributions else "- (not extracted)"
         paper_lim_lines = chr(10).join(f"- {l}" for l in review.limitations_paper) if review.limitations_paper else "- (not mentioned in paper)"
@@ -682,6 +688,7 @@ Remember:
 *Powered by Deep Reading Question Framework - 14 dimensions of analysis*
 """
 
-        Path(output_path).write_text(report_header, encoding="utf-8")
-        console.print(f"\n  Deep Reading Report saved to: {{output_path}}")
-        return str(output_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(report_header, encoding="utf-8")
+        console.print(f"\n  Deep Reading Report saved to: {out_file}")
+        return str(out_file)

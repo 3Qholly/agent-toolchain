@@ -8,10 +8,10 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from flask import Blueprint, request, jsonify, send_from_directory, render_template, current_app
+from flask import Blueprint, request, jsonify, send_from_directory, render_template, current_app, Response, stream_with_context
 
 from ..registry import SkillRegistry
-from ..schemas import SkillConfig
+from ..schemas import SkillConfig, extract_json, get_session_output_dir
 from ..agent import IntentParser
 
 bp = Blueprint("main", __name__)
@@ -22,7 +22,7 @@ _parser = IntentParser()
 
 def _save_upload(file) -> str:
     """Save uploaded file and return its path."""
-    filename = f"{uuid.uuid4().hex}_{file.filename}"
+    filename = f"{uuid.uuid4().hex[:8]}_{file.filename}"
     path = Path(current_app.config["UPLOAD_FOLDER"]) / filename
     file.save(str(path))
     return str(path)
@@ -32,7 +32,9 @@ def _run_skill(skill_name: str, input_path: str, params: dict, timeout: int = 30
     """Execute a skill and return JSON-serializable result."""
     import shutil
     skill = _registry.load(skill_name)
-    config = SkillConfig(skill_name=skill_name, input_path=input_path, params=params, timeout=timeout)
+    # Extract output_path from params into SkillConfig
+    output_path = params.pop("output_path", None)
+    config = SkillConfig(skill_name=skill_name, input_path=input_path, output_path=output_path, params=params, timeout=timeout)
     result = skill.execute(config)
     upload_dir = Path(current_app.config["UPLOAD_FOLDER"])
     served_artifacts = []
@@ -68,6 +70,32 @@ def _relative_artifacts(artifacts: list[str]) -> list[str]:
     return urls
 
 
+# --- SSE progress support ---
+import threading
+import queue as queue_mod
+import time as _time
+
+_progress_queues: dict[str, queue_mod.Queue] = {}
+
+
+def _emit_progress(task_id: str, event: str, data: dict):
+    """Push a progress event to all listeners of a task."""
+    if task_id in _progress_queues:
+        _progress_queues[task_id].put((event, data))
+
+
+def _run_skill_with_progress(task_id: str, skill_name: str, input_path: str, params: dict, timeout: int = 300):
+    """Execute a skill in background, emitting SSE progress events."""
+    _emit_progress(task_id, "step_start", {"skill": skill_name})
+    try:
+        result = _run_skill(skill_name, input_path, params, timeout=timeout)
+        _emit_progress(task_id, "step_done", {"skill": skill_name, "success": result["success"], "summary": result["summary"]})
+        return result
+    except Exception as e:
+        _emit_progress(task_id, "step_error", {"skill": skill_name, "error": str(e)})
+        raise
+
+
 def _resolve_open_path(path: str) -> Path:
     """Resolve a UI path or /uploads URL to a local path."""
     if path.startswith("/uploads/"):
@@ -96,11 +124,7 @@ If the message matches a skill, output JSON: {{"skill": "<skill_name>", "reply":
 If no match, output JSON: {{"skill": null, "reply": "<helpful Chinese reply suggesting what they can do>"}}
 Output ONLY JSON."""
         resp = llm.chat("You are a helpful assistant. Output ONLY JSON.", prompt, max_tokens=300)
-        import json, re
-        text = resp.content
-        text = re.sub(r'^```(?:json)?\s*', '', text)
-        text = re.sub(r'\s*```$', '', text)
-        data = json.loads(text)
+        data = extract_json(resp.content, expect="object")
         if data.get("skill"):
             return None
         return {
@@ -308,9 +332,9 @@ def verify():
     if not file:
         return jsonify({"success": False, "errors": ["No file uploaded"]}), 400
     input_path = _save_upload(file)
-    project_dir = request.form.get("project_dir", "paper_verify").strip() or "paper_verify"
-    if project_dir == "paper_verify":
-        project_dir = f"paper_verify_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+    # Create per-session output directory under outputs/
+    session_dir = get_session_output_dir("verify")
+    project_dir = str(session_dir)
     timeout = int(request.form.get("timeout", 600))
     threshold = float(request.form.get("threshold", 3.0))
     localization_task = request.form.get("localization_task", "auto")
@@ -321,6 +345,7 @@ def verify():
         "threshold": threshold,
         "localization_task": localization_task,
         "measurement_model": measurement_model,
+        "allow_python_fallback": True,
     }
     if matlab_path:
         params["matlab_path"] = matlab_path
@@ -336,6 +361,29 @@ def verify():
 
 
 # API: Open file/folder in OS
+
+@bp.route("/api/progress/<task_id>")
+def sse_progress(task_id):
+    """SSE endpoint for real-time progress updates."""
+    def generate():
+        q = queue_mod.Queue()
+        _progress_queues[task_id] = q
+        try:
+            while True:
+                try:
+                    event, data = q.get(timeout=30)
+                    import json as _json
+                    yield f"event: {event}\ndata: {_json.dumps(data, ensure_ascii=False)}\n\n"
+                    if event in ("done", "error"):
+                        break
+                except queue_mod.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            _progress_queues.pop(task_id, None)
+
+    return Response(stream_with_context(generate()), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
 
 @bp.route("/api/open-file")
 def open_file():
@@ -393,6 +441,36 @@ def open_folder():
         return jsonify({"success": True, "summary": "Opened folder: " + str(p)})
     except Exception as e:
         return jsonify({"success": False, "errors": [str(e)]}), 500
+
+
+@bp.route("/api/llm-status")
+def llm_status():
+    """Check LLM API configuration status."""
+    from ..llm_interface import LLMInterface
+    llm = LLMInterface.get_instance()
+    return jsonify({
+        "success": True,
+        "available": llm.is_available,
+        "model": llm.model,
+    })
+
+
+@bp.route("/api/llm-config", methods=["POST"])
+def llm_config():
+    """Update LLM API key at runtime."""
+    data = request.get_json(silent=True) or {}
+    api_key = data.get("api_key", "").strip()
+    if api_key:
+        os.environ["OPENAI_API_KEY"] = api_key
+    model = data.get("model", "").strip()
+    from ..llm_interface import LLMInterface
+    LLMInterface.reset_instance()
+    llm = LLMInterface.get_instance(model or "auto")
+    return jsonify({
+        "success": True,
+        "available": llm.is_available,
+        "model": llm.model,
+    })
 
 
 @bp.route("/api/list-folder")
@@ -486,15 +564,21 @@ def agent():
     if file:
         uploaded_path = _save_upload(file)
 
-    # Execute all steps in sequence
+    # Generate task ID for SSE progress
+    task_id = uuid.uuid4().hex[:8]
+
+    # Create per-session output directory under outputs/
+    session_dir = get_session_output_dir("agent", session_id=task_id)
+
+    # Execute all steps in sequence with output chaining
     all_results = []
     combined_artifacts = []
     combined_metrics = {}
     combined_errors = []
-    # All file-needing steps use the originally uploaded file
-    # (each skill works on the same paper independently)
     shared_input = uploaded_path
     last_output_path = ""
+    last_extraction_artifacts = []  # .m files from extraction step
+    last_verify_dir = ""           # output dir from verification step
 
     for i, step in enumerate(steps):
         skill_name = step["skill"]
@@ -513,17 +597,38 @@ def agent():
                     "success": False,
                     "summary": "No file - please upload a paper/document file",
                 })
+                _emit_progress(task_id, "step_error", {"step": i+1, "skill": skill_name, "error": "No file"})
                 continue
 
-        # Skill-specific defaults
+        # Skill-specific defaults — all skills save to the session directory
         if skill_name == "deep_research":
             params.setdefault("query", message)
             params.setdefault("include_comparison", False)
+            params.setdefault("output_path", str(session_dir))
         elif skill_name == "word_report":
             params.setdefault("title", "Research Report")
+            params.setdefault("output_path", str(session_dir))
         elif skill_name == "algorithm_verification":
-            params.setdefault("project_dir", "web_verify")
+            params.setdefault("project_dir", str(session_dir))
+            # Chain: pass .m files from extraction step so verification reuses them
+            if last_extraction_artifacts:
+                params["matlab_files"] = ";".join(last_extraction_artifacts)
+                params["allow_python_fallback"] = True
+        elif skill_name == "algorithm_extraction":
+            params.setdefault("output_path", str(session_dir))
+        elif skill_name == "simulation_analysis":
+            params.setdefault("output_path", str(session_dir))
+            # Chain: use verification output dir as input
+            if last_verify_dir:
+                input_path = last_verify_dir
+        elif skill_name == "data_analysis":
+            params.setdefault("output_path", str(session_dir))
+        elif skill_name == "chart_visualization":
+            params.setdefault("output_path", str(session_dir))
+        elif skill_name == "code_documentation":
+            params.setdefault("output_path", str(session_dir))
 
+        _emit_progress(task_id, "step_start", {"step": i+1, "skill": skill_name, "total": len(steps)})
         try:
             result = _run_skill(skill_name, input_path, params)
             all_results.append({
@@ -539,8 +644,20 @@ def agent():
                 combined_metrics.update(result["metrics"])
             if result.get("errors"):
                 combined_errors.extend(result["errors"])
-            # Keep original uploaded file as shared input for all steps
-            # (auto-chaining outputs is too error-prone)
+
+            _emit_progress(task_id, "step_done", {"step": i+1, "skill": skill_name, "success": result["success"]})
+
+            # Chain outputs to next step
+            if result["success"]:
+                # extraction -> verification: collect .m files
+                if skill_name == "algorithm_extraction":
+                    last_extraction_artifacts = [
+                        a for a in result.get("artifacts", []) if a.endswith(".m")
+                    ]
+                # verification -> analysis: collect output dir
+                elif skill_name == "algorithm_verification":
+                    last_verify_dir = result.get("output_path", "")
+                    last_output_path = last_verify_dir
         except Exception as e:
             combined_errors.append("Step {} ({}): {}".format(i + 1, skill_name, e))
             all_results.append({
@@ -550,6 +667,9 @@ def agent():
                 "success": False,
                 "summary": str(e),
             })
+            _emit_progress(task_id, "step_error", {"step": i+1, "skill": skill_name, "error": str(e)})
+
+    _emit_progress(task_id, "done", {"total_steps": len(steps)})
 
     # Build combined response
     summary_parts = []
@@ -567,4 +687,5 @@ def agent():
         "metrics": combined_metrics,
         "errors": combined_errors,
         "artifacts": combined_artifacts,
+        "task_id": task_id,
     })

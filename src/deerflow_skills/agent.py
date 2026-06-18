@@ -15,7 +15,7 @@ from rich.text import Text
 from rich.prompt import Prompt, Confirm
 
 from .registry import SkillRegistry
-from .schemas import SkillConfig
+from .schemas import SkillConfig, extract_json, get_session_output_dir
 
 console = Console()
 
@@ -133,9 +133,7 @@ Output ONLY the JSON array."""
 
         try:
             resp = llm.chat(system, user, temperature=0.1, max_tokens=1024)
-            ct = resp.content
-            ct = ct[ct.find("["):ct.rfind("]")+1]
-            steps = json.loads(ct)
+            steps = extract_json(resp.content, expect="array")
             if isinstance(steps, list) and len(steps) > 0:
                 return steps
         except Exception:
@@ -297,6 +295,10 @@ class InteractiveAgent:
             descs = " -> ".join(s.get("description", s["skill"]) for s in steps)
             console.print(Panel(f"[bold cyan]Multi-step plan:[/bold cyan] {descs}", border_style="cyan"))
 
+        # Create per-session output directory under outputs/
+        session_dir = get_session_output_dir("agent")
+        console.print(f"  [dim]Output directory: {session_dir}[/dim]")
+
         shared_file = self._last_file_path
 
         for i, step in enumerate(steps):
@@ -341,19 +343,22 @@ class InteractiveAgent:
                         choices=["cdf", "rmse_vs_snr", "heatmap", "boxplot", "bar", "line", "scatter"]
                     )
             elif skill_name == "algorithm_verification":
-                if "project_dir" not in params:
-                    params["project_dir"] = Prompt.ask(
-                        "[bold cyan]Project folder name[/bold cyan]",
-                        default="paper_verify"
-                    )
+                # Use session directory as project_dir
+                params["project_dir"] = str(session_dir)
                 console.print(f"  [dim]Project: {params['project_dir']}[/dim]")
             elif skill_name == "deep_research":
                 if "query" not in params:
                     params["query"] = Prompt.ask("Research topic")
+                params.setdefault("output_path", str(session_dir))
+            # All other skills: default output_path to session_dir
+            if "output_path" not in params and skill_name not in ("academic_paper_review", "algorithm_verification"):
+                params["output_path"] = str(session_dir)
 
+            output_path = params.pop("output_path", None)
             config = SkillConfig(
                 skill_name=skill_name,
                 input_path=str(input_path),
+                output_path=output_path,
                 params=params,
             )
 
@@ -365,8 +370,30 @@ class InteractiveAgent:
 
                 # Pass output as input to next step if applicable
                 if result.success and result.output_path:
-                    # For verification, the output is the project dir with .m files
-                    pass
+                    # extraction -> verification: pass generated .m files
+                    if skill_name == "algorithm_extraction" and result.artifacts:
+                        m_files = [a for a in result.artifacts if a.endswith(".m")]
+                        if m_files:
+                            self._last_extraction_artifacts = m_files
+                    # verification -> simulation_analysis: pass output dir
+                    elif skill_name == "algorithm_verification":
+                        self._last_verify_dir = result.output_path
+
+                # Feed previous step's output into next step
+                if i + 1 < len(steps):
+                    next_skill = steps[i + 1]["skill"]
+                    next_params = steps[i + 1].get("params", {})
+                    # extraction -> verification: pass .m files so verification reuses them
+                    if next_skill == "algorithm_verification" and hasattr(self, "_last_extraction_artifacts"):
+                        next_params["matlab_files"] = ";".join(self._last_extraction_artifacts)
+                        steps[i + 1]["params"] = next_params
+                    # verification -> simulation_analysis: pass result dir
+                    elif next_skill == "simulation_analysis" and hasattr(self, "_last_verify_dir"):
+                        if not steps[i + 1].get("needs_file", True):
+                            steps[i + 1]["needs_file"] = True
+                        # Use verification output as input for analysis
+                        if not input_path and self._last_verify_dir:
+                            input_path = self._last_verify_dir
             except Exception as e:
                 console.print(f"[bold red]Error in step {i+1}: {e}[/bold red]")
                 if not Confirm.ask("Continue with next step?", default=True):

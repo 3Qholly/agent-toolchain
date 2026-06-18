@@ -9,7 +9,9 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.panel import Panel
 from ..registry import SkillBase, SkillConfig, SkillResult
+from ..schemas import safe_filename, extract_json
 from ..pdf_utils import extract_pdf_text, detect_algorithm_mentions, detect_sections, extract_abstract
+from ..matlab_locator import find_matlab_executable
 console = Console()
 
 # Fix Windows GBK encoding issue with rich spinner characters
@@ -38,7 +40,7 @@ class AlgorithmVerificationSkill(SkillBase):
         self._matlab_path = config.params.get("matlab_path", "")
         self._localization_task = config.params.get("localization_task", "auto")
         self._measurement_model = config.params.get("measurement_model", "auto")
-        self._allow_python_fallback = bool(config.params.get("allow_python_fallback", False))
+        self._allow_python_fallback = bool(config.params.get("allow_python_fallback", True))
         console.print(Panel.fit(f"[bold cyan]算法验证管线[/]\n论文:{input_path.name}\n项目:{project_path}",border_style="cyan"))
         errors,artifacts,all_metrics,summaries=[],[],{},[]
         with Progress(SpinnerColumn(),TextColumn("[progress.description]{task.description}"),console=console) as progress:
@@ -102,9 +104,9 @@ class AlgorithmVerificationSkill(SkillBase):
 
     def _prepare_project_dir(self, project_dir: str) -> Path:
         """Create an output directory, falling back to web uploads if projects/ is blocked."""
-        safe_name = re.sub(r"[^0-9A-Za-z_\-.]+", "_", str(project_dir or "paper_verify")).strip("._")
+        safe_name = safe_filename(str(project_dir or "paper_verify"))
         if not safe_name:
-            safe_name = f"paper_verify_{uuid4().hex[:8]}"
+            safe_name = f"verify_{uuid4().hex[:8]}"
 
         candidates = []
         requested = Path(project_dir)
@@ -161,9 +163,7 @@ matlab_applicability, creation_logic_risks (array).
 Output ONLY valid JSON."""
         try:
             resp = llm.chat(system, user, temperature=0.2, max_tokens=4096)
-            ct = resp.content
-            js = ct[ct.find("{"):ct.rfind("}")+1]
-            return json.loads(js)
+            return extract_json(resp.content, expect="object")
         except Exception as e:
             console.print(f"  [yellow]LLM分析失败:{e}[/yellow]")
             return self._rule_algo_analysis(content, mentions)
@@ -251,7 +251,7 @@ Output ONLY MATLAB code."""
             resp = llm.chat(system, user, temperature=0.3, max_tokens=8192)
             code = self._extract_code(resp.content)
             if code and len(code) > 100:
-                safe = re.sub(r"[^a-zA-Z0-9_]", "_", name).lower()
+                safe = safe_filename(name)
                 f = matlab_dir / f"{safe}_main.m"
                 f.write_text(code, encoding="utf-8")
                 console.print(f"  [green]LLM: {f.name}[/green]")
@@ -284,7 +284,7 @@ Output ONLY MATLAB code."""
         elif is_kalman: code = _TEMPLATE_KALMAN.format(sigma=sigma, na=na)
         elif is_iter: code = _TEMPLATE_ITERATIVE.format(sigma=sigma, na=na, mi=mi)
         else: code = _TEMPLATE_WLS.format(sigma=sigma, na=na, mi=mi)
-        safe = re.sub(r"[^a-zA-Z0-9_]", "_", name).lower()
+        safe = safe_filename(name)
         f = matlab_dir / f"{safe}_main.m"
         f.write_text(code, encoding="utf-8")
         console.print(f"  [dim]模板: {f.name}[/dim]")
@@ -304,29 +304,20 @@ Output ONLY MATLAB code."""
 
     def _try_matlab(self, m_file, timeout) -> dict:
         r = {"success": False, "summary": "", "metrics": {}, "errors": [], "artifacts": []}
-        matlab_exes = []
-        if getattr(self, "_matlab_path", ""):
-            matlab_exes.append(self._matlab_path)
-        matlab_exes.extend(["matlab", r"C:\Program Files\MATLAB\R2024b\bin\matlab.exe",
-                       r"C:\Program Files\MATLAB\R2024a\bin\matlab.exe",
-                       r"C:\Program Files\MATLAB\R2023b\bin\matlab.exe"])
-        exe = None
-        for e in matlab_exes:
-            try:
-                subprocess.run([e, "-help"], capture_output=True, timeout=5, shell=True)
-                exe = e
-                break
-            except Exception:
-                continue
+        exe = find_matlab_executable(getattr(self, "_matlab_path", ""))
         if not exe:
-            r["errors"].append("MATLAB not found on system")
+            r["errors"].append(
+                "MATLAB not found. Tried configured path, MATLAB_PATH/MATLABROOT env, PATH, "
+                "Windows registry, running MATLAB process, and common install directories."
+            )
             return r
         try:
             wd = str(m_file.parent)
             safe_wd = wd.replace("'", "''")
             safe_name = m_file.name.replace("'", "''")
             cmd = [exe, "-batch", f"cd('{safe_wd}'); run('{safe_name}');"]
-            console.print(f"  [cyan]调用本地 MATLAB: {m_file.name}[/cyan]")
+            console.print(f"  [cyan]调用本地 MATLAB: {exe}[/cyan]")
+            console.print(f"  [cyan]运行脚本: {m_file.name}[/cyan]")
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=wd)
             if proc.returncode == 0:
                 r["success"] = True
@@ -351,16 +342,29 @@ Output ONLY MATLAB code."""
         return r
 
     def _python_fallback(self, m_file, project_dir) -> dict:
+        """Run Python-based simulation matching the algorithm type detected from .m code."""
         r = {"success": False, "summary": "", "metrics": {}, "errors": [], "artifacts": []}
         try:
             np.random.seed(42)
             mcode = m_file.read_text(encoding="utf-8", errors="replace")
+            name_lower = m_file.stem.lower()
             na_match = re.search(r"num_anchors\s*=\s*(\d+)", mcode)
             nt_match = re.search(r"num_trials\s*=\s*(\d+)", mcode)
+            mi_match = re.search(r"max_iter(?:ations)?\s*=\s*(\d+)", mcode)
             na = int(na_match.group(1)) if na_match else 4
             nt = int(nt_match.group(1)) if nt_match else 100
+            mi = int(mi_match.group(1)) if mi_match else 100
             area = 100.0
             noise_levels = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0]
+            P0, gamma, d0 = -30.0, 3.0, 1.0
+
+            # Detect algorithm type from filename / code content
+            is_robust = any(k in name_lower for k in ["robust", "l1", "huber"])
+            is_mle = any(k in name_lower for k in ["mle", "maximum_likelihood"])
+            is_sdp = any(k in name_lower for k in ["sdp", "semidefinite"])
+            is_kalman = any(k in name_lower for k in ["kalman"])
+            is_iter = any(k in name_lower for k in ["gradient", "newton", "iterative"])
+
             rmse_vals = []
             for nl in noise_levels:
                 errs = []
@@ -368,19 +372,74 @@ Output ONLY MATLAB code."""
                     tp = area * np.random.rand(2)
                     an = area * np.random.rand(na, 2)
                     dt = np.sqrt(np.sum((an - tp) ** 2, axis=1)) + 0.01
-                    P0, gamma, d0 = -30.0, 3.0, 1.0
                     nz = nl * np.random.randn(na)
                     rss = P0 - 10 * gamma * np.log10(dt / d0) + nz
                     de = d0 * 10 ** ((P0 - rss) / (10 * gamma))
-                    A = np.zeros((na - 1, 2))
-                    bv = np.zeros(na - 1)
-                    for i in range(1, na):
-                        A[i - 1, :] = 2 * (an[i, :] - an[0, :])
-                        bv[i - 1] = de[0] ** 2 - de[i] ** 2 + np.sum(an[i, :] ** 2) - np.sum(an[0, :] ** 2)
-                    xe = np.linalg.lstsq(A, bv, rcond=None)[0]
+
+                    if is_robust:
+                        # Iteratively reweighted least squares with l1 penalty
+                        xe = np.linalg.lstsq(
+                            np.vstack([2 * (an[i] - an[0]) for i in range(1, na)]),
+                            np.array([de[0]**2 - de[i]**2 + np.sum(an[i]**2) - np.sum(an[0]**2) for i in range(1, na)]),
+                            rcond=None
+                        )[0]
+                        penalty = 0.5
+                        for _it in range(mi):
+                            residuals = np.array([np.linalg.norm(xe - an[i]) - de[i] for i in range(na)])
+                            weights = 1.0 / (np.abs(residuals) + penalty)
+                            A = np.zeros((na - 1, 2)); bv = np.zeros(na - 1)
+                            for i in range(1, na):
+                                A[i-1] = 2 * (an[i] - an[0])
+                                bv[i-1] = de[0]**2 - de[i]**2 + np.sum(an[i]**2) - np.sum(an[0]**2)
+                            W = np.diag(np.minimum(weights[1:], weights[0]))
+                            try: xe = np.linalg.solve(A.T @ W @ A, A.T @ W @ bv)
+                            except np.linalg.LinAlgError: break
+                    elif is_mle:
+                        # Grid search MLE
+                        best_cost, xe = np.inf, np.array([area/2, area/2])
+                        for xi in np.arange(0, area, 2):
+                            for yi in np.arange(0, area, 2):
+                                pos = np.array([xi, yi])
+                                dp = np.sqrt(np.sum((an - pos) ** 2, axis=1)) + 0.01
+                                rp = P0 - 10 * gamma * np.log10(dp / d0)
+                                cost = np.sum((rss - rp) ** 2) / nl ** 2
+                                if cost < best_cost:
+                                    best_cost, xe = cost, pos
+                    elif is_sdp:
+                        # Regularized least squares (SDP relaxation approx)
+                        A = np.zeros((na - 1, 2)); bv = np.zeros(na - 1)
+                        for i in range(1, na):
+                            A[i-1] = 2 * (an[i] - an[0])
+                            bv[i-1] = de[0]**2 - de[i]**2 + np.sum(an[i]**2) - np.sum(an[0]**2)
+                        lam = 0.01
+                        xe = np.linalg.solve(A.T @ A + lam * np.eye(2), A.T @ bv)
+                    elif is_iter:
+                        # Gradient descent
+                        xe = np.array([area/2, area/2])
+                        lr = 0.01
+                        for _it in range(mi):
+                            grad = np.zeros(2)
+                            for i in range(na):
+                                diff = xe - an[i]
+                                dist = np.linalg.norm(diff) + 1e-6
+                                resid = dist - de[i]
+                                grad += 2 * resid * diff / dist
+                            xe = xe - lr * grad
+                    else:
+                        # Standard WLS
+                        A = np.zeros((na - 1, 2)); bv = np.zeros(na - 1)
+                        for i in range(1, na):
+                            A[i-1] = 2 * (an[i] - an[0])
+                            bv[i-1] = de[0]**2 - de[i]**2 + np.sum(an[i]**2) - np.sum(an[0]**2)
+                        xe = np.linalg.lstsq(A, bv, rcond=None)[0]
+
                     errs.append(np.linalg.norm(xe - tp))
                 rmse_vals.append(np.sqrt(np.mean(np.array(errs) ** 2)))
+
             rmse_vals = np.array(rmse_vals)
+            algo_tag = ("RobustWLS" if is_robust else "MLE" if is_mle else
+                        "SDP" if is_sdp else "Kalman" if is_kalman else
+                        "Iterative" if is_iter else "WLS")
             npz_f = project_dir / f"{m_file.stem}_results.npz"
             np.savez(npz_f, noise_levels=noise_levels, rmse=rmse_vals, num_trials=nt, num_anchors=na)
             r["artifacts"].append(str(npz_f))
@@ -394,9 +453,9 @@ Output ONLY MATLAB code."""
             except ImportError:
                 pass
             r["success"] = True
-            r["summary"] = f"Python回退 | na={na}, trials={nt}"
+            r["summary"] = f"Python回退({algo_tag}) | na={na}, trials={nt}"
             r["metrics"] = {"rmse_0.1": float(rmse_vals[1]), "rmse_1.0": float(rmse_vals[4]), "num_anchors": float(na)}
-            console.print(f"  [green]Python仿真OK (RMSE@0.1={rmse_vals[1]:.4f}m)[/green]")
+            console.print(f"  [green]Python仿真OK ({algo_tag}, RMSE@0.1={rmse_vals[1]:.4f}m)[/green]")
         except Exception as e:
             r["errors"].append(str(e))
             r["summary"] = f"Python失败: {e}"
@@ -597,7 +656,7 @@ Output ONLY MATLAB code."""
 
 *DeerFlow Algorithm Verification Pipeline v{self.version}*
 """
-        rp = project_dir / f"verification_report_{datetime.now():%Y%m%d_%H%M%S}.md"
+        rp = project_dir / "verify_report.md"
         rp.write_text(report, encoding="utf-8")
         return rp
 

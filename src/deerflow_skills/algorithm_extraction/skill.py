@@ -17,8 +17,9 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from ..registry import SkillBase, SkillConfig, SkillResult
-from ..schemas import AlgorithmExtraction
+from ..schemas import AlgorithmExtraction, safe_filename
 from ..pdf_utils import extract_pdf_text, extract_abstract, detect_sections, detect_algorithm_mentions
+from ..matlab_locator import find_matlab_executable
 
 console = Console()
 
@@ -221,7 +222,7 @@ class AlgorithmExtractionSkill(SkillBase):
                 )
 
             progress.update(task, description="保存结果...")
-            output_path = self._save_results(algo, config.output_path, input_path)
+            output_path, m_file_path = self._save_results(algo, config.output_path, input_path)
 
             progress.update(task, description="✓ 算法提取完成")
 
@@ -234,7 +235,7 @@ class AlgorithmExtractionSkill(SkillBase):
                 "num_parameters": float(len(algo.parameters)),
                 "num_issues": float(len(algo.issues)),
             },
-            artifacts=[output_path],
+            artifacts=[str(m_file_path), output_path],
         )
 
     def _extract_algorithm(self, content: str, algo_mentions: list = None) -> AlgorithmExtraction:
@@ -267,30 +268,56 @@ PAPER CONTENT:
 
 Output ONLY valid JSON."""
 
-            response = llm.chat(system_prompt, user_prompt, temperature=0.2, max_tokens=6000)
-            json_text = response.content
-            json_text = re.sub(r"^```(?:json)?\s*", "", json_text)
-            json_text = re.sub(r"\s*```$", "", json_text)
-            data = json.loads(json_text)
-
-            algo = AlgorithmExtraction(
-                algorithm_name=data.get("algorithm_name", "Unknown Algorithm"),
-                pseudocode=data.get("pseudocode", ""),
-            )
-            algo.localization_problem = data.get("localization_problem", "")
-            algo.measurement_model = data.get("measurement_model", "")
-            algo.algorithm_creation_logic = data.get("algorithm_creation_logic", "")
-            algo.matlab_applicability = data.get("matlab_applicability", "")
-            # Merge any parameters found during extraction
-            extracted_params = data.get("simulation_parameters", {})
-            if extracted_params:
-                algo.parameters = extracted_params
+            response = llm.chat(system_prompt, user_prompt, temperature=0.2, max_tokens=6000, timeout=240, retries=2)
+            data = self._parse_json_object(response.content)
+            algo = self._algorithm_from_json(data)
 
             console.print(f"  [green]LLM: 提取算法 '{algo.algorithm_name}'[/green]")
             return algo
         except Exception as e:
             console.print(f"  [yellow]LLM算法提取失败: {e}[/yellow]")
             return None
+
+    def _parse_json_object(self, text: str) -> dict:
+        """Extract a JSON object from raw model output, including fenced or prefixed text."""
+        if not text or not str(text).strip():
+            raise ValueError("LLM returned empty content")
+        raw = str(text).strip()
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+        decoder = json.JSONDecoder()
+        for idx, char in enumerate(raw):
+            if char != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(raw[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+        raise ValueError("No valid JSON object found in LLM response")
+
+    def _algorithm_from_json(self, data: dict) -> AlgorithmExtraction:
+        name = (
+            data.get("algorithm_name")
+            or data.get("primary_algorithm")
+            or data.get("name")
+            or "Unknown Algorithm"
+        )
+        pseudocode = data.get("pseudocode") or data.get("algorithm_steps") or ""
+        if isinstance(pseudocode, list):
+            pseudocode = "\n".join(f"{i + 1}. {step}" for i, step in enumerate(pseudocode))
+
+        algo = AlgorithmExtraction(algorithm_name=str(name), pseudocode=str(pseudocode))
+        algo.algorithm_family = str(data.get("algorithm_family") or data.get("algorithm_type") or data.get("primary_category") or "")
+        algo.localization_problem = str(data.get("localization_problem", ""))
+        algo.measurement_model = str(data.get("measurement_model", ""))
+        algo.algorithm_creation_logic = str(data.get("algorithm_creation_logic", ""))
+        algo.matlab_applicability = str(data.get("matlab_applicability", ""))
+        extracted_params = data.get("simulation_parameters") or data.get("extracted_parameters") or {}
+        if isinstance(extracted_params, dict):
+            algo.parameters = extracted_params
+        return algo
 
     def _build_algo_extract_prompt(self) -> str:
         return """You are an expert in wireless localization algorithms and MATLAB reproduction. Your task is to read an academic paper and extract the COMPLETE algorithm it describes.
@@ -544,6 +571,20 @@ Rules:
             if config.params.get("auto_verify", True):
                 llm_code = self._verify_and_fix_matlab(llm_code, algo, paper_content, config)
             return llm_code
+
+        for attempt in range(2):
+            regenerated = self._llm_regenerate_matlab_code(
+                algo,
+                paper_content,
+                "",
+                "Initial MATLAB generation returned empty content or non-MATLAB output.",
+                attempt,
+            )
+            if regenerated and not self._is_nonfunctional_matlab_code(regenerated):
+                if config.params.get("auto_verify", True):
+                    regenerated = self._verify_and_fix_matlab(regenerated, algo, paper_content, config)
+                return regenerated
+
         if config.params.get("allow_template_fallback", False):
             console.print("  [yellow]LLM不可用，按用户允许使用参考模板。[/yellow]")
             return self._template_generate_matlab_code(algo)
@@ -596,32 +637,9 @@ Rules:
 
     def _find_matlab_executable(self, config: SkillConfig) -> Optional[str]:
         """Find MATLAB executable path from config or system."""
-        # Check config.matlab_path
-        matlab_path = getattr(config, 'matlab_path', None)
-        if matlab_path:
-            p = Path(matlab_path)
-            if p.exists():
-                return str(p)
-            # Try common suffixes
-            for suffix in ["/bin/matlab.exe", "\\bin\\matlab.exe", "/bin/matlab"]:
-                candidate = Path(matlab_path + suffix) if not matlab_path.endswith(suffix) else Path(matlab_path)
-                if candidate.exists():
-                    return str(candidate)
-        # Check config.params
-        matlab_path = config.params.get("matlab_path", "")
-        if matlab_path and Path(matlab_path).exists():
-            return matlab_path
-        # Try 'where matlab'
-        try:
-            result = subprocess.run(["where", "matlab"], capture_output=True, text=True, timeout=10)
-            if result.returncode == 0:
-                for line in result.stdout.strip().split("\n"):
-                    line = line.strip()
-                    if line and Path(line).exists():
-                        return line
-        except Exception:
-            pass
-        return None
+        return find_matlab_executable(
+            getattr(config, "matlab_path", None) or config.params.get("matlab_path", "")
+        )
 
     def _run_matlab_code(self, m_file: Path, config: SkillConfig) -> subprocess.CompletedProcess:
         """Run a .m file via MATLAB -batch. Returns CompletedProcess."""
@@ -775,9 +793,11 @@ Output ONLY the MATLAB code, no explanation text. Start directly with the script
 
             response = llm.chat(system_prompt, user_prompt, temperature=0.2, max_tokens=8192)
             code = self._extract_matlab_code(response.content)
-            if code and len(code) > 200:
+            if code and len(code) > 200 and self._looks_like_matlab_code(code):
                 console.print("  [green]LLM: MATLAB代码生成成功[/green]")
                 return code
+            if code:
+                console.print("  [yellow]LLM返回内容不像 MATLAB 代码，准备重试生成[/yellow]")
         except Exception as e:
             console.print(f"  [yellow]LLM MATLAB生成失败: {e}[/yellow]")
         return ""
@@ -847,9 +867,11 @@ Return ONLY MATLAB code:"""
 
             response = llm.chat(system_prompt, user_prompt, temperature=0.1, max_tokens=12000)
             code = self._extract_matlab_code(response.content)
-            if code and len(code) > 300:
+            if code and len(code) > 300 and self._looks_like_matlab_code(code):
                 console.print(f"  [green]LLM: 重新生成 MATLAB 代码成功 ({len(code)} chars)[/green]")
                 return code
+            if code:
+                console.print("  [yellow]LLM重新生成结果仍不像 MATLAB 代码[/yellow]")
         except Exception as e:
             console.print(f"  [yellow]LLM重新生成失败: {e}[/yellow]")
         return ""
@@ -896,6 +918,30 @@ Output ONLY valid MATLAB code. No markdown fences, no explanation text."""
             if line_s.startswith("%") or line_s.startswith("function") or line_s.startswith("clear"):
                 return "\n".join(stripped.split("\n")[i:])
         return stripped
+
+    def _looks_like_matlab_code(self, code: str) -> bool:
+        stripped = (code or "").strip()
+        if not stripped:
+            return False
+        if stripped.startswith("{") or stripped.startswith("["):
+            return False
+        lowered = stripped.lower()
+        matlab_markers = [
+            "function ",
+            "clear",
+            "clc",
+            "rng(",
+            "cvx_begin",
+            "for ",
+            "end",
+            "save(",
+            "plot(",
+            "fprintf(",
+            "optimset",
+            "fmin",
+            "lsq",
+        ]
+        return sum(1 for marker in matlab_markers if marker in lowered) >= 3
 
     def _template_generate_matlab_code(self, algo: AlgorithmExtraction) -> str:
         """Fallback: template-based MATLAB generation."""
@@ -1988,9 +2034,9 @@ Rules:
             output_dir = Path(output_path)
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        safe_name = re.sub(r"[^0-9A-Za-z_]+", "_", algo.algorithm_name.lower()).strip("_")
+        safe_name = safe_filename(algo.algorithm_name)
         if not safe_name:
-            safe_name = "extracted_algorithm"
+            safe_name = "extracted_algo"
         m_file = output_dir / f"{safe_name}.m"
         m_file.write_text(algo.matlab_code, encoding="utf-8")
 
@@ -2143,12 +2189,12 @@ Saved to: `{m_file.name}`
 
 *Report generated by DeerFlow Algorithm Extraction Skill (v{self.version})*
 """
-        report_file = output_dir / f"algorithm_report_{datetime.now():%Y%m%d_%H%M%S}.md"
+        report_file = output_dir / "algo_report.md"
         report_file.write_text(report, encoding="utf-8")
 
         console.print(f"\n  Algorithm code saved to: [bold green]{m_file}[/bold green]")
         console.print(f"  Report saved to: [bold green]{report_file}[/bold green]")
-        return str(output_dir)
+        return str(output_dir), str(m_file)
 
     def _save_failure_report(
         self, algo: AlgorithmExtraction, output_path: Optional[str], input_path: Path, reason: str
@@ -2211,7 +2257,7 @@ algorithm because the generated code could not be traced reliably to the paper.
 - Manually add the paper equations, simulation table, and solver requirements.
 - Re-run extraction after the model can cite the paper-specific measurement model, objective, constraints, and recovery steps.
 """
-        report_file = output_dir / f"algorithm_extraction_failed_{datetime.now():%Y%m%d_%H%M%S}.md"
+        report_file = output_dir / "extraction_failed.md"
         report_file.write_text(report, encoding="utf-8")
         console.print(f"  [red]Algorithm extraction stopped: {reason}[/red]")
         console.print(f"  Failure report saved to: [bold yellow]{report_file}[/bold yellow]")

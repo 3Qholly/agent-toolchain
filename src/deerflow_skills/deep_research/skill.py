@@ -1,4 +1,4 @@
-﻿"""
+"""
 Deep Research Skill
 Automated literature review, technology trend analysis, and comparison
 algorithm search for wireless communication research.
@@ -482,12 +482,19 @@ class DeepResearchSkill(SkillBase):
         return report
 
     def _save_report(self, content, output_path, query):
+        safe_query = re.sub(r'[^\w\s-]', '', query[:30]).strip().replace(' ', '_') or "research"
         if output_path is None:
-            safe_query = re.sub(r'[^\\w\\s-]', '', query[:30]).strip()
-            output_path = str(Path(f"deep_research_{safe_query}_{datetime.now():%Y%m%d_%H%M%S}.md"))
+            path = Path(f"research_{safe_query}.md")
+        else:
+            out_path = Path(output_path)
+            # If output_path is a directory, put report file inside it
+            if out_path.is_dir() or (not out_path.suffix):
+                out_path.mkdir(parents=True, exist_ok=True)
+                path = out_path / f"research_{safe_query}.md"
+            else:
+                path = out_path
 
-        path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
-        console.print(f"\n  [Tools] 研究报告已保存至: [bold green]{output_path}[/bold green]")
+        console.print(f"\n  [Tools] 研究报告已保存至: [bold green]{path}[/bold green]")
         return str(path)

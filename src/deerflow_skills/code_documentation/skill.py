@@ -329,12 +329,19 @@ class CodeDocumentationSkill(SkillBase):
         doc_format: str,
     ) -> str:
         """Save generated documentation to file."""
+        ext = ".md" if doc_format == "markdown" else ".rst"
         if output_path is None:
-            ext = ".md" if doc_format == "markdown" else ".rst"
-            output_path = str(
-                input_path.parent / f"CODE_DOCS_{datetime.now():%Y%m%d_%H%M%S}{ext}"
-            )
+            out_file = input_path.parent / f"CODE_DOCS_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+        else:
+            out_path = Path(output_path)
+            # If output_path is a directory, put doc file inside it
+            if out_path.is_dir() or (not out_path.suffix):
+                out_path.mkdir(parents=True, exist_ok=True)
+                out_file = out_path / f"CODE_DOCS_{datetime.now():%Y%m%d_%H%M%S}{ext}"
+            else:
+                out_file = out_path
 
-        Path(output_path).write_text(content, encoding="utf-8")
-        console.print(f"\n  📚 代码文档已保存至: [bold green]{output_path}[/bold green]")
-        return output_path
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(content, encoding="utf-8")
+        console.print(f"\n  📚 代码文档已保存至: [bold green]{out_file}[/bold green]")
+        return str(out_file)

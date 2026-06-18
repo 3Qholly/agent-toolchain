@@ -219,6 +219,11 @@ async function sendAgentMessage() {
     agentFileInput.value = "";
     agentFileName.textContent = "";
     const loadingEl = addChatMsg("system", '<div class="loading"><div class="spinner"></div><span>正在分析...</span></div>');
+
+    // SSE progress tracking
+    let progressEl = null;
+    let es = null;
+
     try {
         let res;
         if (file) {
@@ -234,9 +239,23 @@ async function sendAgentMessage() {
             });
         }
         const data = await res.json();
-        const box = document.createElement("div");
-        renderResult(box, data);
-        loadingEl.querySelector(".msg-content").innerHTML = box.innerHTML;
+
+        // If multi-step, connect to SSE for progress
+        if (data.task_id && data.steps && data.steps.length > 1) {
+            const msgContent = loadingEl.querySelector(".msg-content");
+            let progressHtml = '<div class="progress-tracker">';
+            data.steps.forEach((s, i) => {
+                const icon = s.success ? "&#10003;" : "&#10007;";
+                const cls = s.success ? "step-ok" : (s.summary && s.summary.includes("No file") ? "step-fail" : "step-pending");
+                progressHtml += `<div class="progress-step ${cls}"><span class="step-num">${i+1}</span><span class="step-name">${escapeHtml(s.skill)}</span><span class="step-icon">${icon}</span></div>`;
+            });
+            progressHtml += '</div>';
+            msgContent.innerHTML = progressHtml;
+        } else {
+            const box = document.createElement("div");
+            renderResult(box, data);
+            loadingEl.querySelector(".msg-content").innerHTML = box.innerHTML;
+        }
     } catch (err) {
         loadingEl.querySelector(".msg-content").innerHTML = `<p style="color:#ef4444;">请求失败：${escapeHtml(err.message)}</p>`;
     }
@@ -343,3 +362,47 @@ document.getElementById("docsForm")?.addEventListener("submit", async (e) => {
     const res = await fetch("/api/docs", { method: "POST", body: form });
     renderResult(container, await res.json());
 });
+
+// ── Settings panel ──────────────────────────────────────────
+async function checkLlmStatus() {
+    const badge = document.getElementById("llmStatusBadge");
+    if (!badge) return;
+    try {
+        const res = await fetch("/api/llm-status");
+        const data = await res.json();
+        if (data.available) {
+            badge.style.background = "#ecfdf5";
+            badge.style.color = "#166534";
+            badge.textContent = "LLM 已连接 (" + (data.model || "auto") + ")";
+        } else {
+            badge.style.background = "#fef2f2";
+            badge.style.color = "#991b1b";
+            badge.textContent = "未配置 API Key (使用规则回退)";
+        }
+    } catch {
+        badge.textContent = "检测失败";
+    }
+}
+
+document.getElementById("settingsSave")?.addEventListener("click", async () => {
+    const apiKey = document.getElementById("settingsApiKey").value.trim();
+    const model = document.getElementById("settingsModel").value.trim();
+    const btn = document.getElementById("settingsSave");
+    btn.disabled = true;
+    btn.textContent = "保存中...";
+    try {
+        await fetch("/api/llm-config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ api_key: apiKey, model }),
+        });
+        await checkLlmStatus();
+        btn.textContent = "已保存";
+    } catch {
+        btn.textContent = "保存失败";
+    }
+    setTimeout(() => { btn.disabled = false; btn.textContent = "保存配置"; }, 2000);
+});
+
+// Check LLM status on page load
+checkLlmStatus();
